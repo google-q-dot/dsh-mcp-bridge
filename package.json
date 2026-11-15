@@ -1,0 +1,65 @@
+{
+  "name": "dsh-mcp-bridge-server",
+  "version": "1.0.0",
+  "description": "Serves a loopback MCP endpoint from the running DeepSeek Harness desktop, so external MCP clients drive the same sessions and answer approvals and questions over MCP.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "dsh-mcp-stdio": "./bin/dsh-mcp-stdio.mjs"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "src",
+    "bin",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.1 <0.3.0",
+    "node": ">=20"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "compatibility": {
+      "node": ">=20",
+      "dsh": ">=0.2.2-rc.1 <0.3.0"
+    }
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check index.js && node --check src/config.js && node --check src/discovery.js && node --check src/interaction-gate.js && node --check src/dsh-ops.js && node --check src/mcp-server.js && node --check src/http-server.js && node --check src/mcp-tools.js && node --check bin/dsh-mcp-stdio.mjs"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "mcp",
+    "model-context-protocol",
+    "agent"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/google-q-dot/dsh-mcp-bridge.git"
+  },
+  "homepage": "https://github.com/google-q-dot/dsh-mcp-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/google-q-dot/dsh-mcp-bridge/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

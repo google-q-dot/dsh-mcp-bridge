@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MCP 桥接",
+    "description": "在运行中的 DeepSeek Harness 桌面应用内提供仅限回环的 MCP 端点，让外部 MCP 客户端驱动同一批会话、切换模型与模式、给子代理发消息，并通过 MCP 答复审批与提问。",
+    "detail": "docs/DETAIL.md"
+  }
+}

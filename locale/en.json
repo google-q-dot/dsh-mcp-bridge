@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MCP bridge",
+    "description": "Serves a loopback MCP endpoint from the running DeepSeek Harness desktop, so external MCP clients drive the same sessions and answer approvals and questions over MCP.",
+    "detail": "docs/DETAIL.md"
+  }
+}
