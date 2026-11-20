@@ -115,8 +115,8 @@ The bridge registers 23 tools; `exposeSubagents` (default on) adds three more, f
 
 - `dsh_list_workspaces` — list workspaces with directory, title, session ids, and directory status.
 - `dsh_create_workspace` — register a workspace for an existing directory (reuses the registration when the directory is already owned).
-- `dsh_list_sessions` — list visible sessions, newest activity first; optional content `query`, `workspaceId`, subagent inclusion, projection reads, `limit`.
-- `dsh_get_session` — one session in detail: passive state, projections, workspace, live model, interaction mode, and every pending interaction.
+- `dsh_list_sessions` — list visible sessions, newest activity first; optional content `query`, `workspaceId`, subagent inclusion, `limit`. Rows stay light: host projections are not forwarded, and `includeProjections: true` adds only a bounded title/plan/permissions subset.
+- `dsh_get_session` — one session in detail: passive state, a bounded projection view, workspace, live model, interaction mode, and every pending interaction. Conversation-sized diagnostics (`contextHeaders`, `turnOutline`, `contextTimeline`, `contextActivity`) are stripped unless `fullProjections: true`.
 
 **Lifecycle**
 
@@ -159,6 +159,10 @@ The bridge registers 23 tools; `exposeSubagents` (default on) adds three more, f
 - `dsh_interrupt_subagent` — interrupt a child's running work (parked inbox kept); while the child still reports `running`, the result carries `turnSettled: false` and the same `dsh_list_subagents` directive.
 
 Two resources complement the tools: `dsh://status` and `dsh://workspaces`, plus the template `dsh://sessions/{sessionId}/summary`.
+
+## Response size
+
+Tool text is compact JSON (no pretty-printing), and `dsh_get_session` / `dsh_configure_session` return a bounded projection view by default. A long session's `contextHeaders` alone can exceed 400 KB, so keeping it out of every reply stops MCP clients from spilling routine calls to `steps/<n>/output.txt`. Pass `fullProjections: true` only when the raw host projection is genuinely needed. `dsh_list_sessions` never forwards the host's attached projections unless `includeProjections: true`, and even then bounds each row.
 
 ## Configuration
 

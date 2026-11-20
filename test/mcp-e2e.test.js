@@ -164,6 +164,7 @@ test('tools/list and tools/call round-trip', async () => {
 
   const called = await rpc(shared.base, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'echo', arguments: { value: 'hi' } } }, { sessionId })
   assert.equal(called.json.result.isError, false)
+  assert.equal(called.json.result.content[0].text, '{"echo":{"value":"hi"}}', 'tool text must be compact JSON')
   assert.deepEqual(JSON.parse(called.json.result.content[0].text), { echo: { value: 'hi' } })
   assert.deepEqual(called.json.result.structuredContent, { echo: { value: 'hi' } })
 })
@@ -173,6 +174,7 @@ test('a tool failure comes back as an isError result, not a protocol error', asy
   const called = await rpc(shared.base, { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'boom' } }, { sessionId })
   assert.equal(called.json.result.isError, true)
   assert.equal(called.json.result.structuredContent.code, 'HOST_SAID_NO')
+  assert.equal(called.json.result.content[0].text.includes('\n'), false, 'error text is compact too')
   assert.equal(called.json.error, undefined)
 })
 

@@ -234,6 +234,121 @@ test('listSessions hides subagent children by default and maps workspaces', asyn
   assert.ok(host.calls.some(([name]) => name === 'search'))
 })
 
+test('listSessions keeps projections opt-in and bounded', async () => {
+  const huge = 'y'.repeat(200_000)
+  const { ops } = build({
+    overrides: {
+      list: async () => ({
+        items: [
+          {
+            sessionId: 'a',
+            updatedAt: 30,
+            running: false,
+            blank: false,
+            agentAvailable: true,
+            // The host may attach projections to the summary; listSessions must
+            // not forward them while includeProjections is false.
+            projections: { values: { contextHeaders: { huge }, title: 'Leaky title' } },
+          },
+          { sessionId: 'b', updatedAt: 20, running: true, blank: false, agentAvailable: true, parentSessionId: 'a', origin: 'subagent' },
+        ],
+      }),
+      projections: async (request, signal) => {
+        requireSignal(signal, 'projections')
+        return {
+          kind: 'sequenced',
+          values: {
+            contextHeaders: { huge },
+            turnOutline: Array.from({ length: 20 }, (_, i) => ({ step: i })),
+            contextTimeline: Array.from({ length: 20 }, (_, i) => ({ seq: i })),
+            contextActivity: { steps: 20 },
+            title: 'Summary',
+            plan: { active: false },
+            permissions: { currentValue: 'read-only' },
+          },
+        }
+      },
+    },
+  })
+
+  const plain = await ops.listSessions({})
+  assert.equal('projections' in plain.sessions[0], false, 'default list must not forward host projections')
+  assert.ok(Buffer.byteLength(JSON.stringify(plain)) < 2_000, 'default list stays small')
+
+  const withProjections = await ops.listSessions({ includeProjections: true })
+  const row = withProjections.sessions[0]
+  assert.equal(row.projections.title, 'Summary')
+  assert.equal(row.projections.contextHeaders, undefined)
+  assert.equal(row.projections.turnOutline, undefined)
+  assert.deepEqual(row.projectionsOmitted.sort(), ['contextActivity', 'contextHeaders', 'contextTimeline', 'turnOutline'])
+  assert.ok(Buffer.byteLength(JSON.stringify(withProjections)) < 10_000, 'projection list rows stay bounded')
+})
+
+test('getSession trims conversation-sized projections unless fullProjections is set', async () => {
+  const huge = 'x'.repeat(400_000)
+  const raw = {
+    contextHeaders: { blob: huge },
+    turnOutline: Array.from({ length: 30 }, (_, i) => ({ step: i })),
+    contextTimeline: Array.from({ length: 30 }, (_, i) => ({ seq: i })),
+    contextActivity: { steps: 30 },
+    title: 'Long session',
+    goal: 'Ship 1.0.1',
+    plan: { active: true },
+    permissions: { currentValue: 'workspace-write' },
+    todos: Array.from({ length: 80 }, (_, i) => ({ text: `todo ${i}` })),
+    modelSelection: { provider: 'p', model: 'm' },
+    tokenUsage: { input: 10, output: 20 },
+    contextPressure: 0.42,
+    sessionStats: { turns: 12 },
+  }
+  const { ops } = build({
+    overrides: {
+      projections: async (request, signal) => {
+        requireSignal(signal, 'projections')
+        return { kind: 'sequenced', asOfSeq: 99, values: raw }
+      },
+    },
+  })
+
+  const detail = await ops.getSession({ sessionId: 'a' })
+  for (const heavy of ['contextHeaders', 'turnOutline', 'contextTimeline', 'contextActivity']) {
+    assert.equal(detail.projections[heavy], undefined, `${heavy} must be stripped by default`)
+  }
+  assert.equal(detail.projections.title, 'Long session')
+  assert.equal(detail.projections.goal, 'Ship 1.0.1')
+  assert.deepEqual(detail.projections.plan, { active: true })
+  assert.equal(detail.projections.permissions.currentValue, 'workspace-write')
+  assert.equal(detail.projections.todos.length, 50, 'todos are capped')
+  assert.equal(detail.projectionsBytes < 16_384 + 2_048, true)
+  assert.deepEqual(detail.projectionsOmitted.sort(), ['contextActivity', 'contextHeaders', 'contextTimeline', 'turnOutline'])
+  assert.ok(Buffer.byteLength(JSON.stringify(detail)) < 20_000, `default getSession stays small, got ${Buffer.byteLength(JSON.stringify(detail))}`)
+
+  const full = await ops.getSession({ sessionId: 'a', fullProjections: true })
+  assert.equal(full.projections.contextHeaders.blob.length, 400_000)
+  assert.equal(full.projectionsFull, true)
+  assert.equal(full.projectionsOmitted, undefined)
+  assert.ok(Buffer.byteLength(JSON.stringify(full)) > 400_000)
+})
+
+test('configureSession returns a bounded projection and can be asked for the full one', async () => {
+  const huge = 'z'.repeat(120_000)
+  const raw = { contextHeaders: { huge }, title: 'T', plan: { active: true }, permissions: { currentValue: 'read-only' } }
+  const { ops } = build({
+    overrides: {
+      projections: async (request, signal) => {
+        requireSignal(signal, 'projections')
+        return { kind: 'sequenced', values: raw }
+      },
+    },
+  })
+  const applied = await ops.configureSession({ sessionId: 'a', planMode: true })
+  assert.equal(applied.projections.title, 'T')
+  assert.equal(applied.projections.contextHeaders, undefined)
+  assert.deepEqual(applied.projectionsOmitted, ['contextHeaders'])
+  const full = await ops.configureSession({ sessionId: 'a', planMode: true, fullProjections: true })
+  assert.equal(full.projections.contextHeaders.huge.length, 120_000)
+})
+
 test('sendMessage samples the cursor first and reports it back', async () => {
   const { ops, host } = build()
   const result = await ops.sendMessage({ sessionId: 'a', text: 'do it' })

@@ -30,7 +30,7 @@ export const ERROR_CODES = Object.freeze({
 })
 
 export const SERVER_NAME = 'dsh-mcp-bridge'
-export const SERVER_VERSION = '1.0.0'
+export const SERVER_VERSION = '1.0.1'
 
 const INSTRUCTIONS = [
   'Drives the running DeepSeek Harness desktop app: workspaces, sessions, prompts, models, permission presets, plan mode, slash commands, background jobs, and subagents.',
@@ -168,7 +168,7 @@ export function createMcpProtocol({ registry, logger }) {
               {
                 uri: content.uri,
                 mimeType: content.mimeType ?? 'application/json',
-                text: typeof content.text === 'string' ? content.text : JSON.stringify(content.value, null, 2),
+                text: typeof content.text === 'string' ? content.text : JSON.stringify(content.value),
               },
             ],
           })
@@ -185,7 +185,9 @@ export function createMcpProtocol({ registry, logger }) {
 
   /** Wrap a tool's return value in the MCP `tools/call` result envelope. */
   function toolResult(value) {
-    const text = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+    // Compact on the wire: pretty-printing doubled the text block's size and
+    // pushed routine replies past MCP clients' spill-to-disk threshold.
+    const text = typeof value === 'string' ? value : JSON.stringify(value)
     const structured = typeof value === 'object' && value !== null && !Array.isArray(value)
     return {
       content: [{ type: 'text', text: text ?? 'null' }],
@@ -198,7 +200,7 @@ export function createMcpProtocol({ registry, logger }) {
   function toolError(error, code) {
     const message = error?.message ?? String(error)
     const payload = { error: message, ...(code === undefined ? {} : { code }) }
-    return { content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }], structuredContent: payload, isError: true }
+    return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload, isError: true }
   }
 
   return {

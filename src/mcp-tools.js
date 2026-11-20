@@ -75,12 +75,12 @@ export function createToolRegistry({ ops, gate, config, logger }) {
       name: 'dsh_list_sessions',
       title: 'List sessions',
       description:
-        'List visible sessions, newest activity first. Pass `query` to restrict to sessions whose log contains a literal string, or `workspaceId` to one workspace. Subagent children are hidden unless `includeSubagents` is true.',
+        'List visible sessions, newest activity first. Rows carry only light metadata: projections are omitted unless `includeProjections` is true, and even then only a small title/plan/permissions subset is added (conversation-sized diagnostics are dropped). Pass `query` to restrict to sessions whose log contains a literal string, or `workspaceId` to one workspace. Subagent children are hidden unless `includeSubagents` is true.',
       inputSchema: objectSchema({
         workspaceId: { type: 'string', description: 'Only sessions in this workspace.' },
         query: { type: 'string', description: 'Literal text to search for in session content.' },
         includeSubagents: { type: 'boolean', description: 'Include subagent child sessions (default false).' },
-        includeProjections: { type: 'boolean', description: 'Read title/plan/permissions projections for the returned page (slower; default false).' },
+        includeProjections: { type: 'boolean', description: 'Add a bounded title/plan/permissions projection subset per row (slower; default false).' },
         limit: { type: 'number', description: 'Maximum rows to return (default 30, max 200).' },
       }),
       handler: async (args) => await ops.listSessions(args),
@@ -89,12 +89,16 @@ export function createToolRegistry({ ops, gate, config, logger }) {
       name: 'dsh_get_session',
       title: 'Get session',
       description:
-        'Read one session in detail: passive state (cursor, running, queue, pending input), projections (title, plan, permissions, goal), workspace, live model, interaction mode, every interaction currently waiting on a human, plus `turnSettled` and a `monitoring` follow-up directive when active work or pending input remains.',
+        'Read one session in detail: passive state (cursor, running, queue, pending input), a bounded projection view (title, goal, plan, permissions, todos, model, token/context pressure), workspace, live model, interaction mode, every interaction currently waiting on a human, plus `turnSettled` and a `monitoring` follow-up directive when active work or pending input remains. Conversation-sized diagnostics such as `contextHeaders`, `turnOutline`, `contextTimeline` and `contextActivity` are omitted by default; pass `fullProjections: true` to include them.',
       inputSchema: objectSchema(
         {
           sessionId: SESSION_ID,
           includeRecentEvents: { type: 'boolean', description: 'Append the most recent summarized events (default false).' },
           maxMessages: { type: 'number', description: 'Event page budget when includeRecentEvents is true (default 20).' },
+          fullProjections: {
+            type: 'boolean',
+            description: 'Return the raw host projection values, including conversation-sized diagnostics (default false). Use only for debugging; on long sessions this can exceed hundreds of KB.',
+          },
         },
         ['sessionId'],
       ),
@@ -167,7 +171,7 @@ export function createToolRegistry({ ops, gate, config, logger }) {
       name: 'dsh_configure_session',
       title: 'Configure session',
       description:
-        'Change a session model, permission preset, plan mode, working directory, or interaction mode. Plan and permission switches go through the same `/plan` and `/permission` commands the desktop UI uses.',
+        'Change a session model, permission preset, plan mode, working directory, or interaction mode. Plan and permission switches go through the same `/plan` and `/permission` commands the desktop UI uses. Returns a bounded projection view unless `fullProjections` is true.',
       inputSchema: objectSchema(
         {
           sessionId: SESSION_ID,
@@ -176,6 +180,7 @@ export function createToolRegistry({ ops, gate, config, logger }) {
           planMode: { type: 'boolean', description: 'Enter (true) or leave (false) plan mode.' },
           cwd: { type: 'string', description: 'New working directory for the session.' },
           interactionMode: INTERACTION_MODE,
+          fullProjections: { type: 'boolean', description: 'Return raw host projection values, including conversation-sized diagnostics (default false).' },
         },
         ['sessionId'],
       ),

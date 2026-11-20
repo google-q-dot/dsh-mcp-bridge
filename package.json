@@ -1,6 +1,6 @@
 {
   "name": "dsh-mcp-bridge-server",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Serves a loopback MCP endpoint from the running DeepSeek Harness desktop, so external MCP clients drive the same sessions and answer approvals and questions over MCP.",
   "type": "module",
   "main": "./index.js",

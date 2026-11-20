@@ -124,6 +124,90 @@ function plain(value) {
 }
 
 /**
+ * Projection values that grow with the conversation and matter only for deep
+ * diagnostics. They are excluded from the default reply: one long session's
+ * `contextHeaders` alone measured ~405 KB, and every MCP client that persists
+ * large tool text ends up spilling it to `steps/<n>/output.txt`. Callers that
+ * really want the raw projection pass `fullProjections: true`.
+ */
+const HEAVY_PROJECTION_KEYS = Object.freeze(['contextHeaders', 'turnOutline', 'contextTimeline', 'contextActivity'])
+const HEAVY_PROJECTION_SET = new Set(HEAVY_PROJECTION_KEYS)
+
+/**
+ * Order used when a projection has to be cut to fit its byte budget. The
+ * fields callers act on come first; unknown future fields are kept last so a
+ * new heavy diagnostic cannot crowd out `plan` or `permissions`.
+ */
+const PROJECTION_PRIORITY = Object.freeze([
+  'title',
+  'goal',
+  'plan',
+  'permissions',
+  'modelSelection',
+  'tokenUsage',
+  'contextPressure',
+  'contextBreakdown',
+  'sessionStats',
+  'sessionListMetadata',
+  'workingDirectory',
+  'agentPreset',
+  'todos',
+  'inbox',
+  'userQuestions',
+  'agentTeam',
+  'subagent',
+  'subagentTiming',
+  'subagentCatalog',
+  'imageLimits',
+  'costUsage',
+  'conversationContinuation',
+])
+
+/** Compact byte size of a JSON value, matching what the MCP text block costs. */
+function compactBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value))
+}
+
+/**
+ * Return a bounded projection view.
+ *
+ * The default drops the conversation-sized diagnostic fields and then keeps
+ * the highest-priority remaining fields until `budget` bytes. Omitted keys are
+ * reported so callers can decide to re-read with `fullProjections`.
+ *
+ * @param {unknown} values - raw `projection.values`.
+ * @param {{budget?: number, full?: boolean}} [options] - view controls.
+ * @returns {{values: object, omitted: string[], bytes: number, full: boolean}}
+ */
+export function slimProjections(values, { budget = 16_384, full = false } = {}) {
+  if (!isPlainObject(values)) return { values: {}, omitted: [], bytes: 2, full: false }
+  if (full === true) return { values, omitted: [], bytes: compactBytes(values), full: true }
+  const keys = Object.keys(values)
+  const ordered = [
+    ...PROJECTION_PRIORITY.filter((key) => keys.includes(key)),
+    ...keys.filter((key) => !PROJECTION_PRIORITY.includes(key)).sort(),
+  ]
+  const out = {}
+  const omitted = []
+  for (const key of ordered) {
+    if (HEAVY_PROJECTION_SET.has(key)) {
+      omitted.push(key)
+      continue
+    }
+    let value = values[key]
+    // Individual todos are cheap but a long session can accumulate hundreds.
+    if (key === 'todos' && Array.isArray(value) && value.length > 50) value = value.slice(0, 50)
+    const candidate = { ...out, [key]: value }
+    if (compactBytes(candidate) > budget) {
+      omitted.push(key)
+      continue
+    }
+    out[key] = value
+  }
+  return { values: out, omitted, bytes: compactBytes(out), full: false }
+}
+
+/**
  * Build the operations object for one plugin lifetime.
  *
  * @param {object} options - dependencies.
@@ -646,7 +730,6 @@ export function createOps({ ctx, config, gate, logger, life }) {
           origin: summary.origin,
           workspaceId: workspace === undefined ? undefined : String(workspace.id),
           workspaceTitle: workspace?.title,
-          ...(summary.projections?.values === undefined ? {} : { projections: plain(summary.projections.values) }),
         })
       }
       rows.sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0))
@@ -656,8 +739,12 @@ export function createOps({ ctx, config, gate, logger, life }) {
           sliced.slice(0, 25).map(async (row) => {
             try {
               const projections = await projectionsOf(row.sessionId, 15_000)
-              row.projections = projections.values
+              // A list page must stay small: keep only the light fields and drop
+              // conversation-sized diagnostics (`contextHeaders`, timelines).
+              const view = slimProjections(projections.values, { budget: 2_048 })
+              row.projections = view.values
               row.projectionKind = projections.kind
+              if (view.omitted.length > 0) row.projectionsOmitted = view.omitted
             } catch (error) {
               row.projectionError = String(error?.message ?? error)
             }
@@ -667,19 +754,29 @@ export function createOps({ ctx, config, gate, logger, life }) {
       return { sessions: sliced, total: rows.length, truncated: rows.length > sliced.length }
     },
 
-    /** Full state of one session: state, projections, model, mode, pending interactions. */
-    async getSession({ sessionId, includeRecentEvents = false, maxMessages = 20 } = {}) {
+    /**
+     * Full state of one session: state, projections, model, mode, pending interactions.
+     *
+     * `projections` is a bounded view by default (conversation-sized diagnostics
+     * such as `contextHeaders` are dropped); pass `fullProjections: true` for the
+     * raw host projection.
+     */
+    async getSession({ sessionId, includeRecentEvents = false, maxMessages = 20, fullProjections = false } = {}) {
       requireId(sessionId, 'sessionId')
       const controller = sessions()
       const [state, projections] = await Promise.all([stateOf(sessionId, 30_000), projectionsOf(sessionId, 30_000)])
+      const projectionView = slimProjections(projections.values, { budget: 16_384, full: fullProjections === true })
       const liveAgent = ctx.get('agents')?.get?.(sessionId)
       const { index } = workspaceIndex()
       const workspace = index.get(sessionId)
       const summary = {
         sessionId,
         state: plain(state),
-        projections: projections.values,
+        projections: projectionView.values,
         projectionKind: projections.kind,
+        projectionsBytes: projectionView.bytes,
+        ...(projectionView.omitted.length === 0 ? {} : { projectionsOmitted: projectionView.omitted }),
+        ...(fullProjections === true ? { projectionsFull: true } : {}),
         cwd: liveAgent?.session?.header?.cwd,
         agentPreset: liveAgent?.session?.header?.agentPreset,
         workspaceId: workspace === undefined ? undefined : String(workspace.id),
@@ -856,11 +953,24 @@ export function createOps({ ctx, config, gate, logger, life }) {
       return result
     },
 
-    /** Change a live session's model, permission preset, plan mode, cwd, or gate mode. */
-    async configureSession({ sessionId, model, permissionPreset, planMode, cwd: directory, interactionMode } = {}) {
+    /**
+     * Change a live session's model, permission preset, plan mode, cwd, or gate mode.
+     *
+     * The returned projection is bounded like `getSession`; pass
+     * `fullProjections: true` for the raw host values.
+     */
+    async configureSession({ sessionId, model, permissionPreset, planMode, cwd: directory, interactionMode, fullProjections = false } = {}) {
       requireId(sessionId, 'sessionId')
       const applied = await applySessionSettings(sessionId, { model, permissionPreset, planMode, cwd: directory, interactionMode }, config.maxWaitMs)
-      return { sessionId, applied, projections: (await projectionsOf(sessionId, 30_000)).values }
+      const view = slimProjections((await projectionsOf(sessionId, 30_000)).values, { budget: 8_192, full: fullProjections === true })
+      return {
+        sessionId,
+        applied,
+        projections: view.values,
+        projectionsBytes: view.bytes,
+        ...(view.omitted.length === 0 ? {} : { projectionsOmitted: view.omitted }),
+        ...(fullProjections === true ? { projectionsFull: true } : {}),
+      }
     },
 
     // ------------------------------------------------------------ prompts
