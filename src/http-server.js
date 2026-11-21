@@ -88,6 +88,8 @@ function readBody(req) {
 export function createHttpBridge({ config, registry, protocol, token, instanceId, logger, streamGraceMs = STREAM_GRACE_MS }) {
   /** @type {Map<string, {id: string, protocolVersion: string, initialized: boolean, lastUsed: number}>} */
   const sessions = new Map()
+  /** @type {Map<string, {res: import('node:http').ServerResponse, heartbeat: NodeJS.Timeout}>} */
+  const notificationStreams = new Map()
   /** @type {Set<import('node:net').Socket>} */
   const sockets = new Set()
   let boundPort = 0
@@ -307,8 +309,61 @@ export function createHttpBridge({ config, registry, protocol, token, instanceId
       return
     }
     const sessionId = req.headers['mcp-session-id']
-    if (typeof sessionId === 'string' && sessionId !== '') sessions.delete(sessionId)
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      sessions.delete(sessionId)
+      const stream = notificationStreams.get(sessionId)
+      if (stream !== undefined) {
+        clearInterval(stream.heartbeat)
+        notificationStreams.delete(sessionId)
+        stream.res.end()
+      }
+    }
     sendJson(res, 200, { ok: true, sessions: sessions.size })
+  }
+
+  /**
+   * Server-initiated SSE stream for MCP notifications.
+   *
+   * Streamable HTTP lets a client open `GET /mcp` and receive notifications
+   * here. The bridge has one event worth publishing: the optional workflow
+   * service appeared or disappeared, so `tools/list` changed.
+   */
+  function handleGet(req, res) {
+    if (!authorized(req)) {
+      sendText(res, 401, 'unauthorized', { 'www-authenticate': 'Bearer' })
+      return
+    }
+    const sessionId = req.headers['mcp-session-id']
+    if (typeof sessionId !== 'string' || sessionId === '' || !sessions.has(sessionId)) {
+      sendText(res, 404, 'unknown or expired session', { 'mcp-session-id': String(sessionId ?? '') })
+      return
+    }
+    const accept = String(req.headers.accept ?? '')
+    if (!accept.includes('text/event-stream')) {
+      sendText(res, 406, 'GET /mcp requires Accept: text/event-stream')
+      return
+    }
+    const previous = notificationStreams.get(sessionId)
+    if (previous !== undefined) {
+      clearInterval(previous.heartbeat)
+      previous.res.end()
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'mcp-session-id': sessionId,
+    })
+    res.write(': bridge notification stream\n\n')
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(': keep-alive\n\n')
+    }, HEARTBEAT_MS)
+    heartbeat.unref?.()
+    notificationStreams.set(sessionId, { res, heartbeat })
+    res.on('close', () => {
+      clearInterval(heartbeat)
+      if (notificationStreams.get(sessionId)?.res === res) notificationStreams.delete(sessionId)
+    })
   }
 
   function handleHealth(req, res) {
@@ -358,16 +413,17 @@ export function createHttpBridge({ config, registry, protocol, token, instanceId
         handleDelete(req, res)
         return
       case 'OPTIONS':
-        res.writeHead(204, { allow: 'POST, DELETE, OPTIONS', 'content-length': '0' })
+        res.writeHead(204, { allow: 'POST, GET, DELETE, OPTIONS', 'content-length': '0' })
         res.end()
         return
       case 'GET':
+        handleGet(req, res)
+        return
       case 'HEAD':
-        // No server-initiated stream: the specification allows 405 here.
-        sendText(res, 405, 'this endpoint does not offer a server-initiated SSE stream', { allow: 'POST, DELETE, OPTIONS' })
+        sendText(res, 405, 'HEAD is not supported on the notification stream', { allow: 'POST, GET, DELETE, OPTIONS' })
         return
       default:
-        sendText(res, 405, 'method not allowed', { allow: 'POST, DELETE, OPTIONS' })
+        sendText(res, 405, 'method not allowed', { allow: 'POST, GET, DELETE, OPTIONS' })
     }
   }
 
@@ -415,6 +471,38 @@ export function createHttpBridge({ config, registry, protocol, token, instanceId
       return sessions.size
     },
 
+    /** @returns {number} open server-notification streams. */
+    get notificationStreamCount() {
+      return notificationStreams.size
+    },
+
+    /**
+     * Publish one JSON-RPC notification to every open GET stream.
+     *
+     * @param {string} method - e.g. `notifications/tools/list_changed`.
+     * @param {object} [params] - notification params.
+     * @returns {number} how many streams accepted the frame.
+     */
+    notify(method, params) {
+      const frame = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method, ...(params === undefined ? {} : { params }) })}\n\n`
+      let sent = 0
+      for (const { res } of notificationStreams.values()) {
+        if (res.writableEnded) continue
+        try {
+          res.write(frame)
+          sent += 1
+        } catch {
+          /* the stream closed between the check and the write */
+        }
+      }
+      return sent
+    },
+
+    /** Announce a `tools/list` change (optional workflow service loaded/unloaded). */
+    notifyToolsChanged() {
+      return this.notify('notifications/tools/list_changed')
+    },
+
     /**
      * Stop listening and drop every connection.
      *
@@ -424,6 +512,15 @@ export function createHttpBridge({ config, registry, protocol, token, instanceId
      * callback — and with it a plugin unload — cannot hang on a parked client.
      */
     async close() {
+      for (const { res, heartbeat } of notificationStreams.values()) {
+        clearInterval(heartbeat)
+        try {
+          res.end()
+        } catch {
+          /* already closed */
+        }
+      }
+      notificationStreams.clear()
       for (const session of sessions.values()) session.initialized = false
       sessions.clear()
       if (server === undefined) return

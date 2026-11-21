@@ -229,10 +229,15 @@ test('DELETE ends the session and later requests are refused', async () => {
   assert.equal(afterwards.response.status, 404)
 })
 
-test('GET /mcp is 405 and /healthz is unauthenticated liveness', async () => {
-  const get = await fetch(`${shared.base}/mcp`, { headers: { authorization: `Bearer ${TOKEN}` } })
-  assert.equal(get.status, 405)
-  assert.equal(get.headers.get('allow'), 'POST, DELETE, OPTIONS')
+test('GET /mcp needs a live session and an SSE accept header; /healthz is liveness', async () => {
+  const stray = await fetch(`${shared.base}/mcp`, { headers: { authorization: `Bearer ${TOKEN}` } })
+  assert.equal(stray.status, 404, 'a notification stream needs an initialized session id')
+
+  const { sessionId } = await initialize(shared.base)
+  const wrongAccept = await fetch(`${shared.base}/mcp`, {
+    headers: { authorization: `Bearer ${TOKEN}`, 'mcp-session-id': sessionId, accept: 'application/json' },
+  })
+  assert.equal(wrongAccept.status, 406)
 
   const health = await fetch(`${shared.base}/healthz`)
   assert.equal(health.status, 200)

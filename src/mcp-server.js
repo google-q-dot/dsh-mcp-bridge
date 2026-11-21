@@ -30,7 +30,7 @@ export const ERROR_CODES = Object.freeze({
 })
 
 export const SERVER_NAME = 'dsh-mcp-bridge'
-export const SERVER_VERSION = '1.0.1'
+export const SERVER_VERSION = '1.1.0'
 
 const INSTRUCTIONS = [
   'Drives the running DeepSeek Harness desktop app: workspaces, sessions, prompts, models, permission presets, plan mode, slash commands, background jobs, and subagents.',
@@ -54,7 +54,7 @@ const INSTRUCTIONS = [
  * @param {{info: Function, warn: Function, error: Function, debug?: Function}} options.logger - host logger.
  * @returns {{handleMessage: Function, negotiate: Function, session: Function}} the handler.
  */
-export function createMcpProtocol({ registry, logger }) {
+export function createMcpProtocol({ registry, logger, toolListChanged = false }) {
   /**
    * Pick the protocol revision for one `initialize` request.
    *
@@ -79,7 +79,7 @@ export function createMcpProtocol({ registry, logger }) {
   /** Server capabilities advertised at initialize. */
   function capabilities() {
     return {
-      tools: { listChanged: false },
+      tools: { listChanged: toolListChanged === true },
       resources: { subscribe: false, listChanged: false },
       logging: {},
     }

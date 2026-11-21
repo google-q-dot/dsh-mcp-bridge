@@ -36,6 +36,15 @@ export const DEFAULT_CONFIG = Object.freeze({
   statePath: undefined,
   /** Whether subagent tools are advertised. */
   exposeSubagents: true,
+  /**
+   * Whether the optional `zcodeWorkflow` tools are advertised.
+   *
+   * - `'auto'` — only when @local/dsh-workflow-zcode provides the service;
+   * - `true` — always, so a forced profile gets a clear SERVICE_UNAVAILABLE
+   *   instead of silently missing tools;
+   * - `false` — never.
+   */
+  exposeZcodeTools: 'auto',
 })
 
 const MIN_WAIT_MS = 1000
@@ -145,9 +154,18 @@ export function normalizeConfig(raw) {
       discoveryPath,
       statePath,
       exposeSubagents: readBoolean(source, 'exposeSubagents', { fallback: DEFAULT_CONFIG.exposeSubagents, warnings }),
+      exposeZcodeTools: readExposeZcodeTools(source.exposeZcodeTools, warnings),
     },
     warnings,
   }
+}
+
+/** `exposeZcodeTools` accepts the literal `'auto'`, or a boolean. */
+function readExposeZcodeTools(value, warnings) {
+  if (value === undefined) return DEFAULT_CONFIG.exposeZcodeTools
+  if (value === 'auto' || value === true || value === false) return value
+  warnings.push(`config.exposeZcodeTools: expected "auto", true or false; using ${JSON.stringify(DEFAULT_CONFIG.exposeZcodeTools)}`)
+  return DEFAULT_CONFIG.exposeZcodeTools
 }
 
 /**

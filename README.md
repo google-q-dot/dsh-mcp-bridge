@@ -109,7 +109,7 @@ Two honest caveats, both visible in the gate:
 
 ## Tool catalog
 
-The bridge registers 23 tools; `exposeSubagents` (default on) adds three more, for 26. Every tool returns plain JSON, and a failure comes back as an `isError` tool result with a stable `code` (`SESSION_NOT_FOUND`, `SERVICE_UNAVAILABLE`, `UNKNOWN_INTERACTION`, `BAD_REQUEST`, …).
+The bridge registers 23 base tools; `exposeSubagents` (default on) adds three more, for 26. When `@local/dsh-workflow-zcode` is loaded and `exposeZcodeTools` is `auto` (the default), four optional workflow tools are added on top — a profile without that plugin still sees exactly 26. Every tool returns plain JSON, and a failure comes back as an `isError` tool result with a stable `code` (`SESSION_NOT_FOUND`, `SERVICE_UNAVAILABLE`, `UNKNOWN_INTERACTION`, `BAD_REQUEST`, …).
 
 **Workspaces and sessions**
 
@@ -134,7 +134,7 @@ The bridge registers 23 tools; `exposeSubagents` (default on) adds three more, f
 
 - `dsh_send_message` — send a user message (text and/or base64 images) with `mode: queue|steer`; `wait` defaults to `true` so calls block until the turn settles (`idle`), an interaction needs a decision (`input-required`), or the budget expires (`timeout`, returning `turnSettled: false` + a `monitoring` follow-up directive). Passing explicit `wait: false` returns `reason: "queued"` with `turnSettled: false` and a mandatory `dsh_wait_session` directive.
 - `dsh_wait_session` — wait for `idle` (`turnSettled: true`) / `input-required` / `timeout` and return output produced after `afterSeq`, looping whenever `turnSettled` is false.
-- `dsh_read_events` — one chronological page of history as compact records (paging with `beforeSeq`/`throughSeq`), optionally of a subagent child log.
+- `dsh_read_events` — one chronological page of history as compact records (paging with `beforeSeq`/`throughSeq`), optionally of a subagent child log. ZCode actor sessions (real child sessions that are not in the subagent catalog) are read from durable persistence after checking their stored parent.
 - `dsh_cancel_session` — cancel the active turn without dropping queued input; reports `turnSettled`, because a cancelled turn can still be winding down.
 - `dsh_manage_queue` — remove, steer, or edit one still-pending queued prompt; steering can resume the turn, so the result reports `turnSettled`.
 - `dsh_list_commands` — the slash commands this session can run.
@@ -158,11 +158,22 @@ The bridge registers 23 tools; `exposeSubagents` (default on) adds three more, f
 - `dsh_prompt_subagent` — message a continuable subagent child (`queue` or `steer`); always returns `turnSettled: false` with a `dsh_list_subagents` directive, because the child runs asynchronously.
 - `dsh_interrupt_subagent` — interrupt a child's running work (parked inbox kept); while the child still reports `running`, the result carries `turnSettled: false` and the same `dsh_list_subagents` directive.
 
+**Workflow runs** (optional, only with `@local/dsh-workflow-zcode`)
+
+- `dsh_zcode_list_runs` — compact run rows (status, current phase, node counts, spent tokens, actor count), scoped by `sessionId`, `cwd`, or `status`.
+- `dsh_zcode_get_run` — one run's phase, bounded node states, actors with their subagent `sessionId`s and token counts, artifact metadata, and error. The script source and trace are opt-in (`includeScript` / `includeTrace`).
+- `dsh_zcode_control_run` — `cancel` one live run, `resume` a failed/cancelled run, `configure` only maxConcurrency/subagentModel (never starts work), or `delete` a settled run. All actions require the owning `sessionId`.
+- `dsh_zcode_session_policy` — read or set whether a session auto-approves the next workflow execution.
+
+The catalog is recomputed on every `tools/list`; when the workflow service is loaded or unloaded after the bridge, connected clients receive `notifications/tools/list_changed` over their `GET /mcp` SSE stream. While the plugin is absent these tools are hidden by default (no context cost); with `exposeZcodeTools: true` they are listed anyway and every handler answers `SERVICE_UNAVAILABLE`.
+
 Two resources complement the tools: `dsh://status` and `dsh://workspaces`, plus the template `dsh://sessions/{sessionId}/summary`.
 
 ## Response size
 
 Tool text is compact JSON (no pretty-printing), and `dsh_get_session` / `dsh_configure_session` return a bounded projection view by default. A long session's `contextHeaders` alone can exceed 400 KB, so keeping it out of every reply stops MCP clients from spilling routine calls to `steps/<n>/output.txt`. Pass `fullProjections: true` only when the raw host projection is genuinely needed. `dsh_list_sessions` never forwards the host's attached projections unless `includeProjections: true`, and even then bounds each row.
+
+`dsh_wait_session` and `dsh_get_session` also append a < 2 KB `activeWorkflowRuns` array when the target session has a live ZCode run: `runId`, `name`, `status`, current `phase`, node counts, and `spentTokens`. A workflow is not a session turn, so the session can look idle while its actors are still working; this keeps the waiting agent oriented without spending a model turn.
 
 ## Configuration
 
@@ -179,6 +190,7 @@ The row accepts these keys. Validation never throws: an unusable value is replac
 | `discoveryPath` | `$DSH_HOME/mcp-bridge.json` | Absolute path of the published record. |
 | `statePath` | `$DSH_HOME/mcp-bridge-state.json` | Absolute path of the per-session interaction-mode bindings (mode `0600`). |
 | `exposeSubagents` | `true` | Whether the three subagent tools are advertised. |
+| `exposeZcodeTools` | `'auto'` | `'auto'` lists the four workflow tools only while `@local/dsh-workflow-zcode` provides `zcodeWorkflow`; `true` lists them even without it (handlers answer `SERVICE_UNAVAILABLE`); `false` always hides them. |
 
 The row inserted by `cordis.patch.yml`:
 

@@ -57,9 +57,28 @@ export function apply(ctx, rawConfig) {
 
     const gate = createInteractionGate({ ctx, config, logger, statePath })
     const ops = createOps({ ctx, config, gate, logger, life })
-    const registry = createToolRegistry({ ops, gate, config, logger })
-    const protocol = createMcpProtocol({ registry, logger })
+    // Optional service: no inject, no import. A profile without
+    // @local/dsh-workflow-zcode keeps exactly the base 26 tools.
+    const getZcodeService = () => {
+      try {
+        return ctx.get?.('zcodeWorkflow')
+      } catch {
+        return undefined
+      }
+    }
+    const registry = createToolRegistry({ ops, gate, config, logger, getZcodeService })
+    const protocol = createMcpProtocol({ registry, logger, toolListChanged: true })
     const bridge = createHttpBridge({ config: runtimeConfig, registry, protocol, token, instanceId, logger })
+
+    // The workflow plugin may load after this one (or be hot-reloaded). The
+    // registry recomputes `tools/list` on every call; this listener additionally
+    // tells connected clients that the list changed, when they hold a GET stream.
+    const offService = ctx.on?.('internal/service', (serviceName) => {
+      if (serviceName !== 'zcodeWorkflow') return
+      const available = Boolean(getZcodeService())
+      logger.info('mcp-bridge: zcodeWorkflow service %s; announcing tools/list_changed', available ? 'available' : 'gone')
+      bridge.notifyToolsChanged()
+    })
 
     let endpoint
     const starting = (async () => {
@@ -87,6 +106,7 @@ export function apply(ctx, rawConfig) {
     })
 
     return async () => {
+      offService?.()
       life.abort(Object.assign(new Error('the MCP bridge is shutting down'), { name: 'AbortError' }))
       gate.dispose()
       try {

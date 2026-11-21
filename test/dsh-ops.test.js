@@ -853,3 +853,93 @@ test('an interrupted subagent reports monitoring only while it still runs', asyn
   assert.equal(alreadyIdle.turnSettled, true)
   assert.equal(alreadyIdle.monitoring, undefined)
 })
+
+test('getSession and waitSession attach a compact activeWorkflowRuns summary', async () => {
+  const workflow = {
+    version: '0.2.3',
+    progress: async ({ sessionId, limit }) => {
+      assert.equal(sessionId, 'a')
+      assert.equal(limit, 5)
+      return {
+        runs: [{
+          runId: 'dwfrun-1',
+          name: 'demo',
+          status: 'running',
+          phase: 'P1',
+          nodeStats: { total: 4, completed: 2, running: 1, failed: 1 },
+          spentTokens: 120,
+        }],
+      }
+    },
+  }
+  const { ops } = build({ services: { zcodeWorkflow: workflow } })
+  const detail = await ops.getSession({ sessionId: 'a' })
+  assert.equal(detail.activeWorkflowRuns[0].runId, 'dwfrun-1')
+  assert.equal(detail.activeWorkflowRuns[0].phase, 'P1')
+  assert.ok(Buffer.byteLength(JSON.stringify(detail.activeWorkflowRuns)) < 1024)
+
+  const waited = await ops.waitSession({ sessionId: 'a', timeoutMs: 1000 })
+  assert.equal(waited.reason, 'idle')
+  assert.equal(waited.activeWorkflowRuns[0].nodeStats.running, 1)
+
+  const status = await ops.statusResource()
+  assert.equal(status.services.zcodeWorkflow, true)
+  assert.equal(status.zcode.available, true)
+  assert.equal(status.zcode.version, '0.2.3')
+})
+
+test('a failing or absent workflow service never breaks a session read', async () => {
+  const broken = { progress: async () => { throw new Error('service unloaded') } }
+  const { ops } = build({ services: { zcodeWorkflow: broken } })
+  const detail = await ops.getSession({ sessionId: 'a' })
+  assert.equal(detail.activeWorkflowRuns, undefined)
+  const status = await ops.statusResource()
+  assert.equal(status.services.zcodeWorkflow, true)
+})
+
+test('readEvents falls back to persistence for a ZCode actor outside the subagent catalog', async () => {
+  const raw = [
+    { seq: 0, time: 1, type: 'user/message', data: { role: 'user', content: [{ type: 'text', text: 'ping' }] } },
+    { seq: 1, time: 2, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'workflow-ok' }] }, usage: { totalTokens: 42 } } },
+    { seq: 2, time: 3, type: 'turn/end', data: { reason: { kind: 'completed' } } },
+  ]
+  const closed = []
+  const sessionController = {
+    events: async () => { throw Object.assign(new Error('subagent descriptor is corrupt'), { code: 'subagent/catalog-diagnostic' }) },
+  }
+  const sessionPersistence = {
+    async open(id, access) {
+      assert.equal(id, 'sess_dwf-actor')
+      assert.equal(access, 'read')
+      return {
+        header: { id, origin: 'subagent', parentSession: 'session-root' },
+        read: async () => ({ events: raw }),
+        close: async () => { closed.push(id) },
+      }
+    },
+  }
+  const { ops } = build({ services: { sessionController, sessionPersistence } })
+  const page = await ops.readEvents({ sessionId: 'session-root', subagentChildSessionId: 'sess_dwf-actor', maxMessages: 10 })
+  assert.equal(page.source, 'persistence')
+  assert.equal(page.events.length, 3)
+  assert.equal(page.events[1].text, 'workflow-ok')
+  assert.deepEqual(page.events[1].usage, { totalTokens: 42 })
+  assert.equal(page.hasMore, false)
+  assert.deepEqual(closed, ['sess_dwf-actor'])
+})
+
+test('the persistence fallback refuses an actor that belongs to another parent', async () => {
+  const sessionController = {
+    events: async () => { throw Object.assign(new Error('subagent descriptor is corrupt'), { code: 'subagent/catalog-diagnostic' }) },
+  }
+  const sessionPersistence = {
+    async open(id) {
+      return { header: { id, origin: 'subagent', parentSession: 'session-other' }, read: async () => ({ events: [] }), close: async () => {} }
+    },
+  }
+  const { ops } = build({ services: { sessionController, sessionPersistence } })
+  await assert.rejects(
+    ops.readEvents({ sessionId: 'session-root', subagentChildSessionId: 'sess_dwf-actor' }),
+    (error) => error.code === 'UNAUTHORIZED_SUBAGENT',
+  )
+})

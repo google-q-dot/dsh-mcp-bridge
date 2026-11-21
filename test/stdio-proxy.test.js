@@ -889,7 +889,7 @@ test('survives a rejected token: stays alive and answers locally', { timeout: 40
   });
   assert.ok(init.result, `initialize must still answer offline: ${JSON.stringify(init)}`);
   assert.equal(init.result.serverInfo.name, 'dsh-mcp-bridge');
-  assert.equal(init.result.serverInfo.version, '1.0.1');
+  assert.equal(init.result.serverInfo.version, '1.1.0');
   assert.equal(init.result.protocolVersion, '2024-11-05');
   assert.deepEqual(init.result.capabilities, { tools: { listChanged: true }, resources: {} });
   assert.match(String(init.result.instructions), /not running or the MCP Bridge plugin is inactive/);

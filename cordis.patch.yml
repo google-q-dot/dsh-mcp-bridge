@@ -9,3 +9,6 @@
       config:
         port: 19830
         interactionMode: auto
+        # 'auto' = expose the four workflow tools only while
+        # @local/dsh-workflow-zcode provides the zcodeWorkflow service.
+        exposeZcodeTools: auto

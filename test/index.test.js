@@ -15,13 +15,13 @@ before(() => {
 after(() => rmSync(root, { recursive: true, force: true }))
 
 /** The plugin only needs get/on/effect/logger from the Host context. */
-function buildHost() {
+function buildHost(extraServices = {}) {
   const logger = quietLogger()
   const sessionController = {
     state: async () => ({ cursor: 3, active: false, running: false, queue: [], pendingInput: [] }),
     projections: async () => ({ kind: 'sequenced', asOfSeq: 3, values: { plan: { active: false } } }),
   }
-  const ctx = createMockContext({ services: { sessionController }, logger })
+  const ctx = createMockContext({ services: { sessionController, ...extraServices }, logger })
   let disposer
   ctx.effect = (fn) => {
     disposer = fn()
@@ -130,4 +130,39 @@ test('unload settles a suspended approval instead of wedging the agent loop', as
 
   await getDisposer()()
   assert.equal(await suspended, 'cancelled', 'an unloaded bridge must not leave the approval hanging')
+})
+
+
+test('the optional workflow tools appear and disappear with the service', async () => {
+  const discover = async (name, extraServices) => {
+    const { ctx, getDisposer } = buildHost(extraServices)
+    const discoveryPath = join(root, `${name}.json`)
+    apply(ctx, { port: 0, discoveryPath, statePath: join(root, `${name}-state.json`) })
+    assert.ok(await waitForFile(discoveryPath))
+    const record = readDiscovery(discoveryPath)
+    const init = await fetch(`http://127.0.0.1:${record.port}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${record.token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
+    })
+    const sessionId = init.headers.get('mcp-session-id')
+    const listed = await fetch(`http://127.0.0.1:${record.port}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${record.token}`, 'mcp-session-id': sessionId },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    })
+    const initialized = await init.json()
+    assert.equal(initialized.result.capabilities.tools.listChanged, true, 'the live bridge can announce tool-list changes')
+    const tools = (await listed.json()).result.tools
+    await getDisposer()()
+    return tools
+  }
+
+  const base = await discover('no-zcode', {})
+  assert.equal(base.length, 26)
+  assert.equal(base.some((tool) => tool.name.startsWith('dsh_zcode_')), false)
+
+  const withZcode = await discover('with-zcode', { zcodeWorkflow: { version: '0.2.3', progress: async () => ({ runs: [] }) } })
+  assert.equal(withZcode.length, 30)
+  assert.equal(withZcode.filter((tool) => tool.name.startsWith('dsh_zcode_')).length, 4)
 })

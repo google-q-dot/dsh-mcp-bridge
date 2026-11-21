@@ -9,6 +9,8 @@
  * @module @local/dsh-mcp-bridge/src/mcp-tools
  */
 
+import { createZcodeToolDefinitions } from './zcode-tools.js'
+
 const SESSION_ID = {
   type: 'string',
   description: 'DSH session id (as returned by dsh_list_sessions or dsh_create_session).',
@@ -45,9 +47,10 @@ function objectSchema(properties, required = []) {
  * @param {object} options.gate - the interaction gate.
  * @param {object} options.config - normalized plugin config.
  * @param {{info: Function, warn: Function, error: Function}} options.logger - host logger.
+ * @param {Function} [options.getZcodeService] - soft discovery for the optional workflow service.
  * @returns {{tools: object[], resources: object[], callTool: Function, readResource: Function, listResources: Function}} catalog.
  */
-export function createToolRegistry({ ops, gate, config, logger }) {
+export function createToolRegistry({ ops, gate, config, logger, getZcodeService = () => undefined }) {
   /** @type {Array<{name: string, title: string, description: string, inputSchema: object, handler: (args: object) => Promise<object>}>} */
   const definitions = [
     // ---------------------------------------------------------- A. discovery
@@ -430,7 +433,19 @@ export function createToolRegistry({ ops, gate, config, logger }) {
     )
   }
 
+  const zcodeDefinitions = createZcodeToolDefinitions({ getService: getZcodeService })
   const byName = new Map(definitions.map((definition) => [definition.name, definition]))
+  const zcodeByName = new Map(zcodeDefinitions.map((definition) => [definition.name, definition]))
+
+  /** Whether the optional zcode tools should be listed right now. */
+  const zcodeExposed = () => {
+    if (config.exposeZcodeTools === false) return false
+    if (config.exposeZcodeTools === true) return true
+    return Boolean(getZcodeService())
+  }
+
+  /** Every tool the registry can currently route, in listing order. */
+  const activeDefinitions = () => (zcodeExposed() ? [...definitions, ...zcodeDefinitions] : definitions)
 
   const resources = [
     {
@@ -450,7 +465,10 @@ export function createToolRegistry({ ops, gate, config, logger }) {
   ]
 
   return {
-    tools: definitions.map(({ name, title, description, inputSchema }) => ({ name, title, description, inputSchema })),
+    /** Recomputed on every tools/list so a late service load is visible. */
+    get tools() {
+      return activeDefinitions().map(({ name, title, description, inputSchema }) => ({ name, title, description, inputSchema }))
+    },
     resources: resources.map(({ uri, name, description, mimeType }) => ({ uri, name, description, mimeType })),
     resourceTemplates: [
       {
@@ -469,7 +487,9 @@ export function createToolRegistry({ ops, gate, config, logger }) {
      * @returns {Promise<object>} plain JSON result.
      */
     async callTool(name, args) {
-      const definition = byName.get(name)
+      // A stale client may still call a zcode tool after the plugin unloaded;
+      // route it to the handler so it gets SERVICE_UNAVAILABLE, not UNKNOWN_TOOL.
+      const definition = byName.get(name) ?? (config.exposeZcodeTools === false ? undefined : zcodeByName.get(name))
       if (definition === undefined) {
         throw Object.assign(new Error(`unknown tool ${JSON.stringify(name)}`), { code: 'UNKNOWN_TOOL' })
       }

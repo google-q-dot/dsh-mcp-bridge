@@ -247,6 +247,36 @@ export function createOps({ ctx, config, gate, logger, life }) {
     return service('sessionController')
   }
 
+  /** Optional service: absent is a normal state, never an error. */
+  function optionalService(name) {
+    try {
+      return ctx.get?.(name)
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Compact active-run summary for wait/getSession.
+   *
+   * The workflow plugin is optional and may unload mid-call; a missing or
+   * failing service must never turn a session read into an error.
+   *
+   * @param {string} sessionId - owning session.
+   * @returns {Promise<object[] | undefined>} up to five compact runs.
+   */
+  async function workflowProgressOf(sessionId) {
+    const workflow = optionalService('zcodeWorkflow')
+    if (workflow?.progress === undefined) return undefined
+    try {
+      const result = await workflow.progress({ sessionId, limit: 5 })
+      const runs = Array.isArray(result?.runs) ? result.runs : []
+      return runs.length === 0 ? undefined : runs
+    } catch {
+      return undefined
+    }
+  }
+
   /**
    * Resolve a live agent for command execution, mapping the host's failure
    * union to an OpsError instead of leaking `{error}` downstream.
@@ -674,6 +704,48 @@ export function createOps({ ctx, config, gate, logger, life }) {
     return { index, workspaces }
   }
 
+  /**
+   * Read a child Session straight from persistence when the controller's
+   * subagent address cannot resolve it (ZCode actors).
+   *
+   * This preserves the controller's authorization rule: the stored header must
+   * name the supplied parent as its parent. The page is the trailing window of
+   * events, not a message-aligned controller page, so it reports `hasMore`
+   * rather than pretending to be identical.
+   */
+  async function readStoredChildEvents({ parentSessionId, childSessionId, throughSeq, beforeSeq, maxMessages }) {
+    const persistence = optionalService('sessionPersistence')
+    if (persistence?.open === undefined) {
+      throw new OpsError('SERVICE_UNAVAILABLE', 'sessionPersistence is not composed, so this actor transcript cannot be read')
+    }
+    let handle
+    try {
+      handle = await persistence.open(childSessionId, 'read', { signal: signalFor(config.maxWaitMs) })
+    } catch (error) {
+      throw new OpsError('SUBAGENT_NOT_FOUND', `cannot open actor session ${childSessionId}: ${error?.message ?? String(error)}`)
+    }
+    try {
+      if (handle.header?.parentSession !== parentSessionId) {
+        throw new OpsError('UNAUTHORIZED_SUBAGENT', `session ${childSessionId} is not a child of ${parentSessionId}`)
+      }
+      const read = await handle.read(0, undefined, { signal: signalFor(config.maxWaitMs) })
+      let events = read.events ?? []
+      if (throughSeq !== undefined) events = events.filter((event) => event.seq <= Number(throughSeq))
+      if (beforeSeq !== undefined) events = events.filter((event) => event.seq < Number(beforeSeq))
+      const budget = Math.max(1, Math.min(Number(maxMessages) || 40, 400))
+      const hasMore = events.length > budget
+      const page = hasMore ? events.slice(-budget) : events
+      return {
+        cursor: page.length === 0 ? null : page[page.length - 1].seq,
+        hasMore,
+        events: page.map(summarizeEvent),
+        source: 'persistence',
+      }
+    } finally {
+      await handle.close().catch(() => {})
+    }
+  }
+
   return {
     // ---------------------------------------------------------------- discovery
     /** List workspaces with their sessions and directory status. */
@@ -845,6 +917,8 @@ export function createOps({ ctx, config, gate, logger, life }) {
       } else {
         summary.turnSettled = true
       }
+      const activeWorkflowRuns = await workflowProgressOf(sessionId)
+      if (activeWorkflowRuns !== undefined) summary.activeWorkflowRuns = activeWorkflowRuns
       return summary
     },
 
@@ -1072,7 +1146,12 @@ export function createOps({ ctx, config, gate, logger, life }) {
       const releases = [gate.markMcpActive(sessionId)]
       if (root !== sessionId) releases.push(gate.markMcpActive(root))
       try {
-        return { sessionId, ...(await waitForSession({ sessionId, afterSeq, timeoutMs: budget, maxMessages })) }
+        const result = await waitForSession({ sessionId, afterSeq, timeoutMs: budget, maxMessages })
+        // A workflow run is not a session turn: the session can be idle while a
+        // dwf run is still driving its actors. This keeps the waiting caller
+        // oriented without forcing it to spend a model turn.
+        const activeWorkflowRuns = await workflowProgressOf(sessionId)
+        return { sessionId, ...result, ...(activeWorkflowRuns === undefined ? {} : { activeWorkflowRuns }) }
       } finally {
         for (const release of releases) release()
       }
@@ -1092,7 +1171,24 @@ export function createOps({ ctx, config, gate, logger, life }) {
         maxMessages: Math.max(1, Math.min(Number(maxMessages) || 40, 400)),
         ...(minTurns === undefined ? {} : { turnWindow: { minMessages: 1, minTurns: Number(minTurns) } }),
       }
-      const page = await sessions().events(request, signalFor(config.maxWaitMs))
+      let page
+      try {
+        page = await sessions().events(request, signalFor(config.maxWaitMs))
+      } catch (error) {
+        // ZCode actors are real child Sessions created with `origin: 'subagent'`
+        // but they are not subagent-catalog entries; the controller refuses the
+        // subagent address. The durable log is still readable, and the header's
+        // parent is checked below, so fall back to persistence for those actors.
+        const fallbackCodes = new Set(['subagent/catalog-diagnostic', 'session/agent-busy', 'subagent/not-found'])
+        if (typeof subagentChildSessionId !== 'string' || subagentChildSessionId === '' || !fallbackCodes.has(error?.code)) throw error
+        return await readStoredChildEvents({
+          parentSessionId: sessionId,
+          childSessionId: subagentChildSessionId,
+          throughSeq,
+          beforeSeq,
+          maxMessages,
+        })
+      }
       return {
         cursor: page.cursor ?? null,
         hasMore: page.hasMore === true,
@@ -1412,6 +1508,8 @@ export function createOps({ ctx, config, gate, logger, life }) {
       const serviceNames = ['sessionController', 'workspaceRegistry', 'workspaceController', 'commands', 'agents', 'jobs', 'subagents', 'userQuestions', 'permissionPresets', 'workingDirectory', 'typertGateway']
       const availability = {}
       for (const name of serviceNames) availability[name] = ctx.get(name) !== undefined
+      const workflow = optionalService('zcodeWorkflow')
+      availability.zcodeWorkflow = workflow !== undefined
       return {
         bridge: {
           pid: process.pid,
@@ -1422,6 +1520,10 @@ export function createOps({ ctx, config, gate, logger, life }) {
           liveDesktopClient: gate.hasLiveClient(),
         },
         services: availability,
+        zcode: {
+          available: workflow !== undefined,
+          ...(workflow?.version === undefined ? {} : { version: String(workflow.version) }),
+        },
         dshVersion: process.env.DSH_VERSION ?? undefined,
         node: process.version,
       }
