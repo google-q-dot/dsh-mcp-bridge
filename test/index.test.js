@@ -159,10 +159,10 @@ test('the optional workflow tools appear and disappear with the service', async 
   }
 
   const base = await discover('no-zcode', {})
-  assert.equal(base.length, 26)
+  assert.equal(base.length, 27)
   assert.equal(base.some((tool) => tool.name.startsWith('dsh_zcode_')), false)
 
   const withZcode = await discover('with-zcode', { zcodeWorkflow: { version: '0.2.3', progress: async () => ({ runs: [] }) } })
-  assert.equal(withZcode.length, 30)
-  assert.equal(withZcode.filter((tool) => tool.name.startsWith('dsh_zcode_')).length, 4)
+  assert.equal(withZcode.length, 32)
+  assert.equal(withZcode.filter((tool) => tool.name.startsWith('dsh_zcode_')).length, 5)
 })

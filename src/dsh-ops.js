@@ -218,7 +218,7 @@ export function slimProjections(values, { budget = 16_384, full = false } = {}) 
  * @param {{get: Function, abort: Function}} options.life - plugin-lifetime abort handle.
  * @returns {object} operations.
  */
-export function createOps({ ctx, config, gate, logger, life }) {
+export function createOps({ ctx, config, gate, logger, life, lifecycle }) {
   /**
    * Compose the plugin lifetime with an optional per-call timeout.
    *
@@ -923,12 +923,78 @@ export function createOps({ ctx, config, gate, logger, life }) {
     },
 
     // ------------------------------------------------------------ lifecycle
-    /** Create a session, then apply the requested title/model/mode settings. */
-    async createSession({ workspaceId, cwd: directory, agentPreset, title, model, permissionPreset, planMode, interactionMode } = {}) {
+    /**
+     * Create a session, with optional logical reuse and ephemeral tracking.
+     *
+     * Reuse is a state-file binding, not a second session log: the returned id
+     * is the same real session. A stale binding is dropped only after an exact
+     * persistence check says the session is missing.
+     */
+    async createSession({
+      workspaceId,
+      cwd: directory,
+      agentPreset,
+      title,
+      model,
+      permissionPreset,
+      planMode,
+      interactionMode,
+      reuseKey,
+      reuseExisting = true,
+      resetOnReuse = false,
+      ephemeral = false,
+      idleArchiveMs,
+    } = {}) {
       if (workspaceId !== undefined && directory !== undefined) {
         throw new OpsError('BAD_REQUEST', 'workspaceId and cwd are mutually exclusive')
       }
+      if (reuseKey !== undefined && (typeof reuseKey !== 'string' || reuseKey.trim() === '')) {
+        throw new OpsError('BAD_REQUEST', 'reuseKey must be a non-empty string')
+      }
+      if (resetOnReuse === true && (typeof reuseKey !== 'string' || reuseKey.trim() === '')) {
+        throw new OpsError('BAD_REQUEST', 'resetOnReuse requires reuseKey')
+      }
+      let requestedIdle
+      if (idleArchiveMs !== undefined) {
+        const number = Number(idleArchiveMs)
+        if (!Number.isFinite(number) || number < 0) throw new OpsError('BAD_REQUEST', 'idleArchiveMs must be a non-negative number')
+        requestedIdle = Math.trunc(number)
+      }
+      const key = typeof reuseKey === 'string' ? reuseKey.trim() : undefined
       const controller = sessions()
+      let previous
+      if (key !== undefined && reuseExisting !== false) {
+        previous = await lifecycle?.lookupReuse?.(key)
+        if (previous !== undefined && resetOnReuse === true) {
+          const archived = await lifecycle.archiveIfSafe(previous.sessionId, 'reuse-reset')
+          if (!archived.archived && archived.reason !== 'already-archived') {
+            throw new OpsError('SESSION_BUSY', `cannot reset reuseKey ${JSON.stringify(key)}: previous session ${previous.sessionId} is ${archived.reason}`)
+          }
+          previous = { ...previous, reset: true }
+          // Already-archived prior sessions are a valid reset target; they are
+          // not removed by archiveIfSafe, so drop their bridge state explicitly.
+          if (archived.reason === 'already-archived') lifecycle.forget(previous.sessionId)
+        } else if (previous !== undefined) {
+          if (lifecycle.isArchived(previous.sessionId)) {
+            await service('workspaceRegistry').unarchiveSession(previous.sessionId)
+          }
+          const applied = await applySessionSettings(previous.sessionId, { model, permissionPreset, planMode, cwd: directory, interactionMode }, config.maxWaitMs)
+          lifecycle.touch(previous.sessionId)
+          lifecycle.registerReuse(key, previous.sessionId)
+          const effectiveIdle = requestedIdle ?? (ephemeral === true ? config.ephemeralIdleArchiveMs : 0)
+          const tracking = ephemeral === true || effectiveIdle > 0
+          if (tracking) lifecycle.track(previous.sessionId, { ephemeral: true, idleArchiveMs: effectiveIdle, reuseKey: key })
+          return {
+            sessionId: previous.sessionId,
+            reused: true,
+            reuseKey: key,
+            archived: false,
+            applied,
+            state: plain(await stateOf(previous.sessionId, 30_000)),
+            ...(tracking ? { ephemeral: true, idleArchiveMs: effectiveIdle } : {}),
+          }
+        }
+      }
       const created = await controller.create({
         ...(workspaceId === undefined ? {} : { workspaceId }),
         ...(directory === undefined ? {} : { cwd: directory }),
@@ -940,7 +1006,20 @@ export function createOps({ ctx, config, gate, logger, life }) {
         applied.title = (await controller.rename({ sessionId, title: title.trim() }))?.title ?? title.trim()
       }
       Object.assign(applied, await applySessionSettings(sessionId, { model, permissionPreset, planMode, interactionMode }, config.maxWaitMs))
-      return { sessionId, agentPreset: created.agentPreset, applied, state: plain(await stateOf(sessionId, 30_000)) }
+      if (key !== undefined) lifecycle?.registerReuse?.(key, sessionId)
+      const effectiveIdle = requestedIdle ?? (ephemeral === true ? config.ephemeralIdleArchiveMs : 0)
+      const tracking = ephemeral === true || effectiveIdle > 0
+      if (tracking) lifecycle?.track?.(sessionId, { ephemeral: true, idleArchiveMs: effectiveIdle, ...(key === undefined ? {} : { reuseKey: key }) })
+      return {
+        sessionId,
+        agentPreset: created.agentPreset,
+        reused: false,
+        ...(key === undefined ? {} : { reuseKey: key }),
+        ...(previous?.reset === true ? { resetPreviousSessionId: previous.sessionId } : {}),
+        ...(tracking ? { ephemeral: true, idleArchiveMs: effectiveIdle } : {}),
+        applied,
+        state: plain(await stateOf(sessionId, 30_000)),
+      }
     },
 
     /** Fork one session at an optional event boundary. */
@@ -952,6 +1031,8 @@ export function createOps({ ctx, config, gate, logger, life }) {
         ...(atSeq === undefined ? {} : { atSeq: Number(atSeq) }),
       })
       const newSessionId = String(forked.sessionId)
+      lifecycle?.touch?.(sessionId)
+      lifecycle?.touch?.(newSessionId)
       let appliedTitle
       if (typeof title === 'string' && title.trim() !== '') {
         appliedTitle = (await controller.rename({ sessionId: newSessionId, title: title.trim() }))?.title
@@ -974,6 +1055,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
       switch (action) {
         case 'archive':
           await registry.archiveSession(sessionId, { stopActivity: true })
+          lifecycle?.forget?.(sessionId)
           return { sessionId, action, archived: true }
         case 'unarchive':
           await registry.unarchiveSession(sessionId)
@@ -1035,6 +1117,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
      */
     async configureSession({ sessionId, model, permissionPreset, planMode, cwd: directory, interactionMode, fullProjections = false } = {}) {
       requireId(sessionId, 'sessionId')
+      lifecycle?.touch?.(sessionId)
       const applied = await applySessionSettings(sessionId, { model, permissionPreset, planMode, cwd: directory, interactionMode }, config.maxWaitMs)
       const view = slimProjections((await projectionsOf(sessionId, 30_000)).values, { budget: 8_192, full: fullProjections === true })
       return {
@@ -1076,6 +1159,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
       if (content.length === 0) throw new OpsError('BAD_REQUEST', 'text or images are required')
       if (mode !== 'queue' && mode !== 'steer') throw new OpsError('BAD_REQUEST', 'mode must be queue or steer')
 
+      lifecycle?.touch?.(sessionId)
       const controller = sessions()
       const before = await stateOf(sessionId, 30_000)
       const requestId = randomUUID()
@@ -1140,6 +1224,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
      */
     async waitSession({ sessionId, afterSeq, timeoutMs, maxMessages = 40 } = {}) {
       requireId(sessionId, 'sessionId')
+      lifecycle?.touch?.(sessionId)
       const budget = clampToConfig(timeoutMs, config.defaultWaitMs, config.maxWaitMs)
       const root = await rootIdOf(sessionId)
       /** @type {Array<() => void>} */
@@ -1199,6 +1284,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
     /** Cancel the active turn of one session without dropping its queue. */
     async cancelSession({ sessionId } = {}) {
       requireId(sessionId, 'sessionId')
+      lifecycle?.touch?.(sessionId)
       const value = plain(sessions().cancel({ sessionId }))
       // Cancellation is a request: the turn may still be winding down, so the caller has to
       // keep watching until the state actually reports idle.
@@ -1210,6 +1296,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
     async manageQueue({ sessionId, itemId, action, text } = {}) {
       requireId(sessionId, 'sessionId')
       requireId(itemId, 'itemId')
+      lifecycle?.touch?.(sessionId)
       let queueAction
       if (action === 'remove') queueAction = { kind: 'remove' }
       else if (action === 'steer') queueAction = { kind: 'steer' }
@@ -1241,6 +1328,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
     async runCommand({ sessionId, line } = {}) {
       requireId(sessionId, 'sessionId')
       if (typeof line !== 'string' || line.trim() === '') throw new OpsError('BAD_REQUEST', 'line is required')
+      lifecycle?.touch?.(sessionId)
       const agent = await requireAgent(sessionId, config.maxWaitMs)
       const commands = service('commands')
       const outcome = commandOutcome(await commands.execute(agent, line.trim(), [], signalFor(config.maxWaitMs)), line.trim())
@@ -1308,6 +1396,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
      * steers the batch into the agent as the message that closes it.
      */
     async respondInteraction({ interactionId, sessionId, callId, answers, outcome, cancel, approve, feedback, selected, custom, text } = {}) {
+      if (typeof sessionId === 'string' && sessionId !== '') lifecycle?.touch?.(sessionId)
       if (typeof interactionId === 'string' && interactionId !== '') {
         const settled = gate.respond(interactionId, { outcome, cancel, approve, feedback, selected, custom, answers })
         return {
@@ -1367,6 +1456,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
     /** Bind the interaction mode of one session's root. */
     async setInteractionMode({ sessionId, mode } = {}) {
       requireId(sessionId, 'sessionId')
+      lifecycle?.touch?.(sessionId)
       const root = await rootIdOf(sessionId)
       const resolved = gate.setMode(root, String(mode))
       return {
@@ -1438,6 +1528,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
     async promptSubagent({ childSessionId, text, delivery = 'queue', clientTimeZone } = {}) {
       requireId(childSessionId, 'childSessionId')
       if (typeof text !== 'string' || text.trim() === '') throw new OpsError('BAD_REQUEST', 'text is required')
+      lifecycle?.touch?.(childSessionId)
       const subagents = service('subagents')
       const receipt = await subagents.prompt(
         {
@@ -1475,6 +1566,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
      */
     async interruptSubagent({ childSessionId } = {}) {
       requireId(childSessionId, 'childSessionId')
+      lifecycle?.touch?.(childSessionId)
       const subagents = service('subagents')
       const receipt = subagents.interruptByUser(childSessionId)
       const root = await rootIdOf(childSessionId).catch(() => childSessionId)
@@ -1502,6 +1594,14 @@ export function createOps({ ctx, config, gate, logger, life }) {
       }
     },
 
+    /** Archive/delete old sessions after strict safety checks. */
+    async cleanupSessions(args = {}) {
+      if (lifecycle?.cleanupSessions === undefined) {
+        throw new OpsError('SERVICE_UNAVAILABLE', 'session lifecycle management is not composed in this bridge')
+      }
+      return await lifecycle.cleanupSessions(args)
+    },
+
     // ------------------------------------------------------------ resources
     /** The `dsh://status` resource: bridge health and service availability. */
     statusResource() {
@@ -1510,11 +1610,25 @@ export function createOps({ ctx, config, gate, logger, life }) {
       for (const name of serviceNames) availability[name] = ctx.get(name) !== undefined
       const workflow = optionalService('zcodeWorkflow')
       availability.zcodeWorkflow = workflow !== undefined
+      let bindings
+      let bindingsError
+      try {
+        bindings = gate.bindingTable()
+      } catch (error) {
+        bindingsError = String(error?.message ?? error)
+      }
+      let lifecycleStatus
+      let lifecycleError
+      try {
+        lifecycleStatus = lifecycle?.status?.()
+      } catch (error) {
+        lifecycleError = String(error?.message ?? error)
+      }
       return {
         bridge: {
           pid: process.pid,
           interactionModeDefault: config.interactionMode,
-          bindings: gate.bindingTable(),
+          ...(bindingsError === undefined ? { bindings } : { bindings: null, bindingsError }),
           pendingInteractions: gate.listPending(),
           mcpActiveSessions: gate.mcpActiveCount(),
           liveDesktopClient: gate.hasLiveClient(),
@@ -1524,6 +1638,7 @@ export function createOps({ ctx, config, gate, logger, life }) {
           available: workflow !== undefined,
           ...(workflow?.version === undefined ? {} : { version: String(workflow.version) }),
         },
+        ...(lifecycleError === undefined ? { lifecycle: lifecycleStatus } : { lifecycle: null, lifecycleError }),
         dshVersion: process.env.DSH_VERSION ?? undefined,
         node: process.version,
       }

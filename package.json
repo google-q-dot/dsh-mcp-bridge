@@ -1,6 +1,6 @@
 {
   "name": "dsh-mcp-bridge-server",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Serves a loopback MCP endpoint from the running DeepSeek Harness desktop, so external MCP clients drive the same sessions and answer approvals and questions over MCP.",
   "type": "module",
   "main": "./index.js",
@@ -38,8 +38,8 @@
     }
   },
   "scripts": {
-    "test": "node --test",
-    "check": "node --check index.js && node --check src/config.js && node --check src/discovery.js && node --check src/interaction-gate.js && node --check src/dsh-ops.js && node --check src/mcp-server.js && node --check src/http-server.js && node --check src/mcp-tools.js && node --check src/zcode-tools.js && node --check bin/dsh-mcp-stdio.mjs && node --check scripts/prepare-publish.mjs",
+    "test": "node --test test/*.test.js",
+    "check": "node --check index.js && node --check src/config.js && node --check src/discovery.js && node --check src/interaction-gate.js && node --check src/session-lifecycle.js && node --check src/state-store.js && node --check src/dsh-ops.js && node --check src/mcp-server.js && node --check src/http-server.js && node --check src/mcp-tools.js && node --check src/zcode-tools.js && node --check bin/dsh-mcp-stdio.mjs && node --check scripts/prepare-publish.mjs",
     "pack:publish": "node scripts/prepare-publish.mjs"
   },
   "keywords": [

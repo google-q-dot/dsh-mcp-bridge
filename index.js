@@ -20,6 +20,8 @@ import { createOps } from './src/dsh-ops.js'
 import { createHttpBridge } from './src/http-server.js'
 import { createInteractionGate } from './src/interaction-gate.js'
 import { createMcpProtocol } from './src/mcp-server.js'
+import { createSessionLifecycle } from './src/session-lifecycle.js'
+import { createStateStore } from './src/state-store.js'
 import { createToolRegistry } from './src/mcp-tools.js'
 
 /** Loader row / plugin identity. */
@@ -55,10 +57,13 @@ export function apply(ctx, rawConfig) {
     /** Mutable copy: a failed bind may fall back to an ephemeral port. */
     const runtimeConfig = { ...config }
 
-    const gate = createInteractionGate({ ctx, config, logger, statePath })
-    const ops = createOps({ ctx, config, gate, logger, life })
+    const stateStore = createStateStore({ path: statePath, logger })
+    const gate = createInteractionGate({ ctx, config, logger, statePath, stateStore })
+    const lifecycle = createSessionLifecycle({ ctx, config, gate, stateStore, logger })
+    const stopLifecycle = lifecycle.start()
+    const ops = createOps({ ctx, config, gate, logger, life, lifecycle })
     // Optional service: no inject, no import. A profile without
-    // @local/dsh-workflow-zcode keeps exactly the base 26 tools.
+    // @local/dsh-workflow-zcode keeps exactly the base 27 tools.
     const getZcodeService = () => {
       try {
         return ctx.get?.('zcodeWorkflow')
@@ -107,6 +112,7 @@ export function apply(ctx, rawConfig) {
 
     return async () => {
       offService?.()
+      await stopLifecycle()
       life.abort(Object.assign(new Error('the MCP bridge is shutting down'), { name: 'AbortError' }))
       gate.dispose()
       try {
@@ -120,3 +126,4 @@ export function apply(ctx, rawConfig) {
     }
   }, 'mcp-bridge: loopback endpoint and interaction gate')
 }
+// Live E2E build marker: 1.2.0 audited.

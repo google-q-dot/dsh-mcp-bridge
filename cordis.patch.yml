@@ -1,14 +1,18 @@
 # The MCP bridge Host row. It opens a loopback-only MCP endpoint inside the
 # DSH Desktop Host process and writes its address + token to
 # ~/.dsh/mcp-bridge.json so local MCP clients (or bin/dsh-mcp-stdio.mjs) can
-# find it. Override `port`, `interactionMode`, or `maxWaitMs` in the profile
-# patch if the defaults do not fit.
+# find it. Override `port`, `interactionMode`, `maxWaitMs`, or the lifecycle
+# knobs (`ephemeralIdleArchiveMs`, `ephemeralSweepIntervalMs`,
+# `maxEphemeralSessions`) in the profile patch if the defaults do not fit.
 - insert:
     - id: dsh-mcp-bridge
       name: 'dsh-mcp-bridge-server'
       config:
         port: 19830
         interactionMode: auto
-        # 'auto' = expose the four workflow tools only while
+        # 'auto' = expose the five workflow tools only while
         # @local/dsh-workflow-zcode provides the zcodeWorkflow service.
         exposeZcodeTools: auto
+        # ephemeralIdleArchiveMs: 900000
+        # ephemeralSweepIntervalMs: 60000
+        # maxEphemeralSessions: 50

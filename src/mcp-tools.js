@@ -123,8 +123,34 @@ export function createToolRegistry({ ops, gate, config, logger, getZcodeService 
         permissionPreset: { type: 'string', description: 'Permission preset name, e.g. read-only, workspace-write, danger-full-access.' },
         planMode: { type: 'boolean', description: 'Start in plan mode.' },
         interactionMode: INTERACTION_MODE,
+        reuseKey: { type: 'string', description: 'Logical key: reuse the same real session across MCP calls instead of creating another one.' },
+        reuseExisting: { type: 'boolean', description: 'Reuse the session bound to reuseKey when it still exists (default true).' },
+        resetOnReuse: { type: 'boolean', description: 'Archive the previous idle session bound to reuseKey and create a fresh one (default false).' },
+        ephemeral: { type: 'boolean', description: 'Track this session for automatic idle archiving.' },
+        idleArchiveMs: { type: 'number', description: 'Idle age before an ephemeral session is auto-archived; defaults to the plugin setting.' },
       }),
       handler: async (args) => await ops.createSession(args),
+    },
+    {
+      name: 'dsh_cleanup_sessions',
+      title: 'Clean up old sessions',
+      description:
+        'Archive old sessions after safety checks. `dryRun` defaults to true. Running, pinned, pending-interaction and unknown-state sessions are never touched; explicit archive may stop an idle live session. `action: "delete"` physically removes only already-archived cold sessions after `confirm: true` and never touches a live session; the session directory must resolve inside $DSH_HOME/sessions, and the same guards as dsh-remote apply (archived, !live, !running, !pinned, !pending, idle). Removing a cross-process session.lock inode cannot be made race-free because the persistence service has no lease-aware deletion API.',
+      inputSchema: objectSchema({
+        action: { type: 'string', enum: ['archive', 'delete'], description: 'archive (default) or delete.' },
+        dryRun: { type: 'boolean', description: 'Report only; default true.' },
+        confirm: { type: 'boolean', description: 'Must be true for action delete with dryRun:false.' },
+        olderThanMs: { type: 'number', description: 'Only sessions whose updatedAt is at least this old.' },
+        onlyEphemeral: { type: 'boolean', description: 'Only sessions tracked as ephemeral.' },
+        onlyBlank: { type: 'boolean', description: 'Only blank sessions.' },
+        onlySubagents: { type: 'boolean', description: 'Only subagent child sessions.' },
+        archivedOnly: { type: 'boolean', description: 'Only sessions already in the archive set.' },
+        sessionIds: { type: 'array', items: { type: 'string' }, description: 'Explicit session ids to consider.' },
+        excludeSessionIds: { type: 'array', items: { type: 'string' }, description: 'Session ids to exclude.' },
+        cwd: { type: 'string', description: 'Only sessions whose cwd matches this directory.' },
+        maxCount: { type: 'number', description: 'Maximum sessions to process (default 100, max 500).' },
+      }),
+      handler: async (args) => await ops.cleanupSessions(args),
     },
     {
       name: 'dsh_fork_session',
@@ -532,7 +558,7 @@ export function validate(schema, args) {
   }
   const properties = schema.properties ?? {}
   for (const key of schema.required ?? []) {
-    if (args[key] === undefined || args[key] === null) {
+    if (args[key] === undefined) {
       throw Object.assign(new Error(`missing required argument ${JSON.stringify(key)}`), { code: 'BAD_REQUEST' })
     }
   }
@@ -551,7 +577,23 @@ export function validate(schema, args) {
 }
 
 function checkValue(path, schema, value) {
-  if (value === null) return
+  // `null` is a JSON value, not “omitted”. Accepting it here would let a
+  // caller bypass every primitive/enum check (and, for example, turn an
+  // explicit delete confirmation into a falsy value the handler never sees).
+  if (value === null) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type]
+    if (types.includes('null')) return
+    throw Object.assign(new Error(`${path} must not be null`), { code: 'BAD_REQUEST' })
+  }
+  const types = Array.isArray(schema.type) ? schema.type : [schema.type]
+  const nonNullTypes = types.filter((type) => type !== 'null')
+  if (Array.isArray(schema.type)) {
+    // The hand-written catalog currently uses single types, but preserve JSON
+    // Schema's common nullable form so explicit `['string', 'null']` does not
+    // accidentally disable validation for non-null values.
+    if (nonNullTypes.length !== 1) throw Object.assign(new Error(`${path} has an unsupported union schema`), { code: 'BAD_REQUEST' })
+    schema = { ...schema, type: nonNullTypes[0] }
+  }
   switch (schema.type) {
     case 'string':
       if (typeof value !== 'string') throw Object.assign(new Error(`${path} must be a string`), { code: 'BAD_REQUEST' })
@@ -572,7 +614,10 @@ function checkValue(path, schema, value) {
     case 'object':
       validate(schema, value)
       return
+    case 'null':
+      throw Object.assign(new Error(`${path} must be null`), { code: 'BAD_REQUEST' })
     default:
       return
   }
 }
+// Live E2E schema marker: null validation enabled.

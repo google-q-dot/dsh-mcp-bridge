@@ -33,7 +33,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { INTERACTION_MODES } from './config.js'
-import { readState, writeState } from './discovery.js'
+import { createStateStore } from './state-store.js'
 
 /** Approval outcomes the host accepts. */
 const APPROVAL_OUTCOMES = Object.freeze(['allowed-once', 'rejected', 'cancelled'])
@@ -64,12 +64,21 @@ function userQuestionError(code, message) {
  * @param {import('@deepseek-ai/cordis').Context} options.ctx - plugin context (services read through it).
  * @param {object} options.config - normalized plugin config.
  * @param {{info: Function, warn: Function, error: Function}} options.logger - host logger.
- * @param {string} options.statePath - absolute path for per-session mode bindings.
+ * @param {string} [options.statePath] - absolute path for the shared state file.
+ * @param {object} [options.stateStore] - shared store; created from `statePath` when omitted.
  * @returns {object} the gate.
  */
-export function createInteractionGate({ ctx, config, logger, statePath }) {
+export function createInteractionGate({ ctx, config, logger, statePath, stateStore }) {
+  const store = stateStore ?? createStateStore({ path: statePath, logger })
   /** @type {Map<string, string>} rootSessionId -> mode */
-  const bindings = new Map(Object.entries(readState(statePath).modes).filter(([, mode]) => INTERACTION_MODES.includes(mode)))
+  const bindings = new Map()
+  try {
+    for (const [sessionId, mode] of Object.entries(store.read().modes)) {
+      if (INTERACTION_MODES.includes(mode)) bindings.set(sessionId, mode)
+    }
+  } catch (error) {
+    logger.warn('mcp-bridge: interaction modes unavailable; approvals will fail closed: %s', error?.message ?? error)
+  }
   /** @type {Map<string, PendingInteraction & {resolve: Function, reject: Function, cleanup?: Function}>} */
   const pending = new Map()
   /** @type {Set<(event: {type: 'added' | 'settled', interaction: PendingInteraction}) => void>} */
@@ -126,16 +135,41 @@ export function createInteractionGate({ ctx, config, logger, statePath }) {
     }
   }
 
-  function persist() {
+  function persist(rootSessionId, mode) {
     try {
-      writeState(statePath, { modes: Object.fromEntries(bindings) })
+      // Update exactly one key. Replacing the whole `modes` object would
+      // overwrite a sibling mode written by a hot-reloaded/external instance;
+      // the shared store also reloads the file first when its signature moved.
+      store.updateSync((state) => {
+        if (mode === 'default') delete state.modes[rootSessionId]
+        else state.modes[rootSessionId] = mode
+        return state
+      })
+      // Pick up sibling/external keys that this gate had not loaded yet.
+      reloadState()
     } catch (error) {
-      logger.warn('mcp-bridge: could not persist interaction modes: %s', error?.message ?? error)
+      logger.warn('mcp-bridge: could not persist interaction mode for %s: %s', rootSessionId, error?.message ?? error)
+      throw error
+    }
+  }
+
+  /** Refresh bindings before every decision so external revocations take effect. */
+  function reloadState() {
+    const modes = store.read().modes
+    bindings.clear()
+    for (const [sessionId, mode] of Object.entries(modes)) {
+      if (INTERACTION_MODES.includes(mode)) bindings.set(sessionId, mode)
     }
   }
 
   /** @param {string} rootSessionId @returns {string} the configured or bound mode. */
   function modeOf(rootSessionId) {
+    try {
+      reloadState()
+    } catch (error) {
+      logger.warn('mcp-bridge: cannot read interaction modes; requiring MCP decision for %s: %s', rootSessionId, error?.message ?? error)
+      return 'mcp'
+    }
     const bound = bindings.get(rootSessionId)
     if (bound !== undefined && INTERACTION_MODES.includes(bound)) return bound
     return config.interactionMode
@@ -502,20 +536,19 @@ export function createInteractionGate({ ctx, config, logger, statePath }) {
    */
   function setMode(rootSessionId, mode) {
     if (mode === 'default') {
-      bindings.delete(rootSessionId)
-      persist()
+      persist(rootSessionId, 'default')
       return modeOf(rootSessionId)
     }
     if (!INTERACTION_MODES.includes(mode)) {
       throw Object.assign(new Error(`mode must be one of ${INTERACTION_MODES.join(', ')}, or "default"`), { code: 'BAD_MODE' })
     }
-    bindings.set(rootSessionId, mode)
-    persist()
+    persist(rootSessionId, mode)
     return mode
   }
 
   /** @returns {Record<string, string>} every explicit binding. */
   function bindingTable() {
+    reloadState()
     return Object.fromEntries(bindings)
   }
 
@@ -547,6 +580,8 @@ export function createInteractionGate({ ctx, config, logger, statePath }) {
     decide,
     setMode,
     bindingTable,
+    reloadState,
+    stateStore: store,
     respond,
     listPending,
     hasPending,

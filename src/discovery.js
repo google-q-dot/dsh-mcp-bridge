@@ -194,10 +194,17 @@ export function retireDiscovery(path, instanceId) {
   }
   if (record.instanceId !== instanceId) return 'kept'
   try {
-    writeJsonFile(path, { ...record, running: false, stoppedAt: new Date().toISOString() })
+    // Re-read immediately before the conditional write; a replacement may have
+    // published between the first read and this point.
+    const current = readDiscovery(path)
+    if (current?.instanceId !== instanceId) return 'kept'
+    writeJsonFile(path, { ...current, running: false, stoppedAt: new Date().toISOString() })
     return 'marked-offline'
   } catch {
     try {
+      // Never unlink without confirming the current file still belongs to us.
+      const current = readDiscovery(path)
+      if (current?.instanceId !== instanceId) return 'kept'
       rmSync(path, { force: true })
       return 'removed'
     } catch {
@@ -223,9 +230,35 @@ export function newInstanceId() {
  * @param {string} path - state-file path.
  * @returns {{version: number, modes: Record<string, string>, defaultMode?: string}} loaded state.
  */
+function normalizeTrackedEntry(value) {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const entry = /** @type {Record<string, unknown>} */ (value)
+  const sessionId = typeof entry.sessionId === 'string' ? entry.sessionId : undefined
+  const lastActivityAt = Number(entry.lastActivityAt)
+  if (!Number.isFinite(lastActivityAt) || lastActivityAt < 0) return undefined
+  return {
+    ...(sessionId === undefined ? {} : { sessionId }),
+    ephemeral: entry.ephemeral === true,
+    idleArchiveMs: Number.isFinite(Number(entry.idleArchiveMs)) && Number(entry.idleArchiveMs) >= 0 ? Number(entry.idleArchiveMs) : 0,
+    lastActivityAt,
+    ...(typeof entry.createdAt === 'number' && Number.isFinite(entry.createdAt) ? { createdAt: entry.createdAt } : {}),
+    ...(typeof entry.reuseKey === 'string' && entry.reuseKey !== '' ? { reuseKey: entry.reuseKey } : {}),
+  }
+}
+
+/**
+ * Load every namespace persisted in the bridge state file.
+ *
+ * `modes`, `reuseKeys` and `tracked` share one file, so partial or older
+ * readers must never drop a namespace they do not understand. Any malformed
+ * entry is ignored rather than making the entire advisory state unreadable.
+ *
+ * @param {string} path - state-file path.
+ * @returns {{version: number, modes: Record<string, string>, reuseKeys: Record<string, string>, tracked: Record<string, object>, defaultMode?: string}} loaded state.
+ */
 export function readState(path) {
   const { value } = readJsonFile(path)
-  const empty = { version: 1, modes: {} }
+  const empty = { version: 1, modes: {}, reuseKeys: {}, tracked: {} }
   if (typeof value !== 'object' || value === null) return empty
   const record = /** @type {Record<string, unknown>} */ (value)
   const modes = {}
@@ -234,9 +267,25 @@ export function readState(path) {
       if (typeof mode === 'string') modes[sessionId] = mode
     }
   }
+  const reuseKeys = {}
+  if (typeof record.reuseKeys === 'object' && record.reuseKeys !== null) {
+    for (const [key, sessionId] of Object.entries(record.reuseKeys)) {
+      if (typeof key === 'string' && key !== '' && typeof sessionId === 'string' && sessionId !== '') reuseKeys[key] = sessionId
+    }
+  }
+  const tracked = {}
+  if (typeof record.tracked === 'object' && record.tracked !== null) {
+    for (const [sessionId, entry] of Object.entries(record.tracked)) {
+      if (typeof sessionId !== 'string' || sessionId === '') continue
+      const normalized = normalizeTrackedEntry(entry)
+      if (normalized !== undefined) tracked[sessionId] = normalized
+    }
+  }
   return {
     version: typeof record.version === 'number' ? record.version : 1,
     modes,
+    reuseKeys,
+    tracked,
     ...(typeof record.defaultMode === 'string' ? { defaultMode: record.defaultMode } : {}),
   }
 }
@@ -250,7 +299,14 @@ export function readState(path) {
  */
 export function writeState(path, state) {
   try {
-    writeJsonFile(path, { version: 1, updatedAt: new Date().toISOString(), ...state }, 0o600)
+    writeJsonFile(path, {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      modes: state.modes ?? {},
+      reuseKeys: state.reuseKeys ?? {},
+      tracked: state.tracked ?? {},
+      ...(typeof state.defaultMode === 'string' ? { defaultMode: state.defaultMode } : {}),
+    }, 0o600)
     return true
   } catch {
     return false

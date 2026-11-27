@@ -30,13 +30,14 @@ export const ERROR_CODES = Object.freeze({
 })
 
 export const SERVER_NAME = 'dsh-mcp-bridge'
-export const SERVER_VERSION = '1.1.0'
+export const SERVER_VERSION = '1.2.0'
 
 const INSTRUCTIONS = [
   'Drives the running DeepSeek Harness desktop app: workspaces, sessions, prompts, models, permission presets, plan mode, slash commands, background jobs, and subagents.',
   'Start with dsh_list_workspaces, then dsh_list_sessions. Send work with dsh_send_message, which waits by default (`wait: true`) until the turn reaches "idle", raises "input-required", or hits the wait budget.',
   'CRITICAL MONITORING RULE: whenever ANY tool returns `turnSettled: false` or `monitoring.required: true` — dsh_send_message, dsh_wait_session, dsh_get_session, dsh_respond_interaction, dsh_run_command, dsh_manage_queue, dsh_cancel_session, dsh_prompt_subagent, dsh_interrupt_subagent (reasons include "timeout", "queued", "running", "input-required", "responded", "subagent-queued", "subagent-interrupted") — DO NOT stop or report completion; follow `monitoring.nextTool` with `monitoring.nextArgs`. Keep looping `dsh_wait_session` (or polling `dsh_list_subagents` for a subagent) and answering any pending approvals/questions with `dsh_list_pending_interactions` + `dsh_respond_interaction` until `reason` is "idle" and `turnSettled` is `true`.',
   'Messages, tool calls, and assistant output you produce here appear live in the same session the desktop window shows.',
+  'For long-lived MCP jobs use dsh_create_session with reuseKey (and ephemeral/idleArchiveMs when the session is disposable). Run dsh_cleanup_sessions with its default dryRun:true before any archive or confirmed delete.',
 ].join(' ')
 
 /**

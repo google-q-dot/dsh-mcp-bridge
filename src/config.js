@@ -32,8 +32,14 @@ export const DEFAULT_CONFIG = Object.freeze({
   defaultWaitMs: 30 * 1000,
   /** Absolute discovery-file path; `undefined` resolves to `$DSH_HOME/mcp-bridge.json`. */
   discoveryPath: undefined,
-  /** Absolute state-file path for per-session mode bindings. */
+  /** Absolute state-file path for per-session modes, reuse keys and lifecycle tracking. */
   statePath: undefined,
+  /** Idle age after which an ephemeral session is auto-archived (15 minutes). */
+  ephemeralIdleArchiveMs: 15 * 60 * 1000,
+  /** How often the ephemeral sweeper runs (1 minute); `0` disables the timer. */
+  ephemeralSweepIntervalMs: 60 * 1000,
+  /** Maximum tracked ephemeral sessions; the oldest idle ones are archived first. */
+  maxEphemeralSessions: 50,
   /** Whether subagent tools are advertised. */
   exposeSubagents: true,
   /**
@@ -141,6 +147,24 @@ export function normalizeConfig(raw) {
   const statePath = typeof source.statePath === 'string' && source.statePath.trim() !== ''
     ? source.statePath.trim()
     : undefined
+  const ephemeralIdleArchiveMs = readInt(source, 'ephemeralIdleArchiveMs', {
+    min: 0,
+    max: 7 * 24 * 60 * 60 * 1000,
+    fallback: DEFAULT_CONFIG.ephemeralIdleArchiveMs,
+    warnings,
+  })
+  const ephemeralSweepIntervalMs = readInt(source, 'ephemeralSweepIntervalMs', {
+    min: 0,
+    max: 24 * 60 * 60 * 1000,
+    fallback: DEFAULT_CONFIG.ephemeralSweepIntervalMs,
+    warnings,
+  })
+  const maxEphemeralSessions = readInt(source, 'maxEphemeralSessions', {
+    min: 0,
+    max: 10_000,
+    fallback: DEFAULT_CONFIG.maxEphemeralSessions,
+    warnings,
+  })
 
   return {
     config: {
@@ -153,6 +177,9 @@ export function normalizeConfig(raw) {
       defaultWaitMs: Math.min(defaultWaitMs, maxWaitMs),
       discoveryPath,
       statePath,
+      ephemeralIdleArchiveMs,
+      ephemeralSweepIntervalMs,
+      maxEphemeralSessions,
       exposeSubagents: readBoolean(source, 'exposeSubagents', { fallback: DEFAULT_CONFIG.exposeSubagents, warnings }),
       exposeZcodeTools: readExposeZcodeTools(source.exposeZcodeTools, warnings),
     },

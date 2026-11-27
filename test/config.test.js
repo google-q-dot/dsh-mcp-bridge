@@ -57,3 +57,20 @@ test('clampTimeout bounds caller input', () => {
   assert.equal(clampTimeout('4500', 30_000, 600_000), 4500)
   assert.equal(clampTimeout('abc', 30_000, 600_000), 30_000)
 })
+test('lifecycle defaults and integer validation', () => {
+  const base = normalizeConfig({}).config
+  assert.equal(base.ephemeralIdleArchiveMs, 900_000)
+  assert.equal(base.ephemeralSweepIntervalMs, 60_000)
+  assert.equal(base.maxEphemeralSessions, 50)
+
+  const tuned = normalizeConfig({ ephemeralIdleArchiveMs: 0, ephemeralSweepIntervalMs: '1500', maxEphemeralSessions: 3 }).config
+  assert.equal(tuned.ephemeralIdleArchiveMs, 0)
+  assert.equal(tuned.ephemeralSweepIntervalMs, 1500)
+  assert.equal(tuned.maxEphemeralSessions, 3)
+
+  const bad = normalizeConfig({ ephemeralIdleArchiveMs: -1, ephemeralSweepIntervalMs: 'abc', maxEphemeralSessions: 20_000 })
+  assert.equal(bad.config.ephemeralIdleArchiveMs, DEFAULT_CONFIG.ephemeralIdleArchiveMs)
+  assert.equal(bad.config.ephemeralSweepIntervalMs, DEFAULT_CONFIG.ephemeralSweepIntervalMs)
+  assert.equal(bad.config.maxEphemeralSessions, DEFAULT_CONFIG.maxEphemeralSessions)
+  assert.equal(bad.warnings.filter((line) => line.toLowerCase().includes('ephemeral')).length, 3)
+})

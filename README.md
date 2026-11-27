@@ -109,7 +109,7 @@ Two honest caveats, both visible in the gate:
 
 ## Tool catalog
 
-The bridge registers 23 base tools; `exposeSubagents` (default on) adds three more, for 26. When `@local/dsh-workflow-zcode` is loaded and `exposeZcodeTools` is `auto` (the default), four optional workflow tools are added on top — a profile without that plugin still sees exactly 26. Every tool returns plain JSON, and a failure comes back as an `isError` tool result with a stable `code` (`SESSION_NOT_FOUND`, `SERVICE_UNAVAILABLE`, `UNKNOWN_INTERACTION`, `BAD_REQUEST`, …).
+The bridge registers 24 base tools; `exposeSubagents` (default on) adds three more, for 27. When `@local/dsh-workflow-zcode` is loaded and `exposeZcodeTools` is `auto` (the default), five optional workflow tools are added on top — a profile without that plugin still sees exactly 27. Every tool returns plain JSON, and a failure comes back as an `isError` tool result with a stable `code` (`SESSION_NOT_FOUND`, `SERVICE_UNAVAILABLE`, `UNKNOWN_INTERACTION`, `BAD_REQUEST`, …).
 
 **Workspaces and sessions**
 
@@ -120,10 +120,11 @@ The bridge registers 23 base tools; `exposeSubagents` (default on) adds three mo
 
 **Lifecycle**
 
-- `dsh_create_session` — create a session in a workspace or a bare `cwd`, then optionally title it and apply a model, permission preset, plan mode, or interaction mode.
+- `dsh_create_session` — create a session in a workspace or a bare `cwd`, then optionally title it and apply a model, permission preset, plan mode, or interaction mode. `reuseKey` reuses the same real session across calls; `resetOnReuse` archives the previous idle session first; `ephemeral` / `idleArchiveMs` track it for automatic idle archiving.
 - `dsh_fork_session` — fork at an optional inclusive event boundary (omit `atSeq` for the latest completed turn).
 - `dsh_rename_session` — rename one session.
 - `dsh_archive_session` — archive (stopping running work), unarchive, pin, or unpin a session.
+- `dsh_cleanup_sessions` — archive or physically delete old sessions with `dryRun: true` by default. Running, pinned, pending-interaction or unknown-state sessions are never touched; explicit archive may stop an idle live session. `delete` never touches live/running/pinned/pending sessions, requires an already-archived cold session and `confirm: true`, verifies the real path stays under `$DSH_HOME/sessions`, and reports freed bytes.
 
 **Configuration**
 
@@ -163,6 +164,7 @@ The bridge registers 23 base tools; `exposeSubagents` (default on) adds three mo
 - `dsh_zcode_list_runs` — compact run rows (status, current phase, node counts, spent tokens, actor count), scoped by `sessionId`, `cwd`, or `status`.
 - `dsh_zcode_get_run` — one run's phase, bounded node states, actors with their subagent `sessionId`s and token counts, artifact metadata, and error. The script source and trace are opt-in (`includeScript` / `includeTrace`).
 - `dsh_zcode_control_run` — `cancel` one live run, `resume` a failed/cancelled run, `configure` only maxConcurrency/subagentModel (never starts work), or `delete` a settled run. All actions require the owning `sessionId`.
+- `dsh_zcode_prune_runs` — dry-run (default) or execute workflow journal pruning via `pruneRuns`; accepts only terminal `statuses` (`completed`, `failed`, `cancelled`) and requires workflow plugin 0.2.4+.
 - `dsh_zcode_session_policy` — read or set whether a session auto-approves the next workflow execution.
 
 The catalog is recomputed on every `tools/list`; when the workflow service is loaded or unloaded after the bridge, connected clients receive `notifications/tools/list_changed` over their `GET /mcp` SSE stream. While the plugin is absent these tools are hidden by default (no context cost); with `exposeZcodeTools: true` they are listed anyway and every handler answers `SERVICE_UNAVAILABLE`.
@@ -174,6 +176,14 @@ Two resources complement the tools: `dsh://status` and `dsh://workspaces`, plus 
 Tool text is compact JSON (no pretty-printing), and `dsh_get_session` / `dsh_configure_session` return a bounded projection view by default. A long session's `contextHeaders` alone can exceed 400 KB, so keeping it out of every reply stops MCP clients from spilling routine calls to `steps/<n>/output.txt`. Pass `fullProjections: true` only when the raw host projection is genuinely needed. `dsh_list_sessions` never forwards the host's attached projections unless `includeProjections: true`, and even then bounds each row.
 
 `dsh_wait_session` and `dsh_get_session` also append a < 2 KB `activeWorkflowRuns` array when the target session has a live ZCode run: `runId`, `name`, `status`, current `phase`, node counts, and `spentTokens`. A workflow is not a session turn, so the session can look idle while its actors are still working; this keeps the waiting agent oriented without spending a model turn.
+
+## Session lifecycle
+
+`mcp-bridge-state.json` has one owner per bridge instance: a serialized read-modify-write store for `modes`, `reuseKeys`, and `tracked`. Before mutation it reloads the file if its signature changed, and the gate updates one mode key rather than replacing the entire namespace; this preserves sequential hot-reload or external edits. The file stays version `1` and mode `0600`; failed writes log a warning. This is not a cross-process file lock, so simultaneous writes from independent processes are not guaranteed to merge.
+
+At startup and periodically (every five sweeper intervals), orphan GC checks every mode/reuse/tracked session with `sessionPersistence.stat(id)` — an exact lookup, not a UI list page. Only an exact miss is removed; storage errors are treated as unknown and keep the entry. A reused session is unarchived and re-touched instead of duplicated. The background sweeper archives only cold, idle, unpinned, pending-free ephemeral sessions, then enforces `maxEphemeralSessions` oldest-first; its timer is `unref()`ed and cleared on unload.
+
+`dsh_cleanup_sessions` is deliberately conservative: running, pinned, pending and unknown-state sessions are never touched, and delete never accepts a live session (explicit archive may stop an idle live one). `action: "delete"` follows the guarded `dsh-remote` pattern — it requires an already-archived cold session and `confirm: true`, canonicalizes `$DSH_HOME/sessions` and the session directory, refuses symlinks/outside paths, then removes the directory and an empty project parent. It cleans bridge state and best-effort registry entries and reports `freedBytes`; a failed state write is returned as `stateCleanupFailed`. Caveat: the persistence service has no lease-aware deletion API, so a writer in another DSH process cannot be excluded atomically; removing a held `session.lock` inode can invalidate that writer's lease. Use deletion only when no other DSH process is using the session.
 
 ## Configuration
 
@@ -188,9 +198,12 @@ The row accepts these keys. Validation never throws: an unusable value is replac
 | `maxWaitMs` | `600000` | Ceiling for one `dsh_send_message` / `dsh_wait_session` wait, `1000`–`3600000`. |
 | `defaultWaitMs` | `30000` | Wait budget when the caller omits `timeoutMs`, `1000`–`3600000`, additionally clamped to `maxWaitMs`. |
 | `discoveryPath` | `$DSH_HOME/mcp-bridge.json` | Absolute path of the published record. |
-| `statePath` | `$DSH_HOME/mcp-bridge-state.json` | Absolute path of the per-session interaction-mode bindings (mode `0600`). |
+| `statePath` | `$DSH_HOME/mcp-bridge-state.json` | Absolute path of the shared state file: interaction modes, `reuseKeys`, and ephemeral tracking (mode `0600`). |
+| `ephemeralIdleArchiveMs` | `900000` | Idle age before an ephemeral session is auto-archived; `0` means immediately when idle, maximum 7 days. |
+| `ephemeralSweepIntervalMs` | `60000` | Sweeper interval; `0` disables the timer. Startup GC still runs. |
+| `maxEphemeralSessions` | `50` | Cap on tracked ephemeral sessions; the oldest idle ones are archived first. `0` disables the cap. |
 | `exposeSubagents` | `true` | Whether the three subagent tools are advertised. |
-| `exposeZcodeTools` | `'auto'` | `'auto'` lists the four workflow tools only while `@local/dsh-workflow-zcode` provides `zcodeWorkflow`; `true` lists them even without it (handlers answer `SERVICE_UNAVAILABLE`); `false` always hides them. |
+| `exposeZcodeTools` | `'auto'` | `'auto'` lists the five workflow tools only while `@local/dsh-workflow-zcode` provides `zcodeWorkflow`; `true` lists them even without it (handlers answer `SERVICE_UNAVAILABLE`); `false` always hides them. |
 
 The row inserted by `cordis.patch.yml`:
 

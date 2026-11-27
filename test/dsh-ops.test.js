@@ -110,7 +110,7 @@ function createHost(overrides = {}) {
   return controller
 }
 
-function build({ services = {}, overrides = {}, config = {} } = {}) {
+function build({ services = {}, overrides = {}, config = {}, lifecycle } = {}) {
   const logger = quietLogger()
   const host = createHost(overrides)
   const commands = {
@@ -204,7 +204,7 @@ function build({ services = {}, overrides = {}, config = {} } = {}) {
   const cfg = normalizeConfig({ maxWaitMs: 30_000, defaultWaitMs: 5000, ...config }).config
   const gate = createInteractionGate({ ctx, config: cfg, logger, statePath: join(root, `state-${Math.random().toString(16).slice(2)}.json`) })
   const life = new AbortController()
-  const ops = createOps({ ctx, config: cfg, gate, logger, life })
+  const ops = createOps({ ctx, config: cfg, gate, logger, life, lifecycle })
   return { ops, ctx, gate, cfg, logger, life, host, commands, jobs, workspaceRegistry, agents, userQuestions, subagents }
 }
 
@@ -942,4 +942,100 @@ test('the persistence fallback refuses an actor that belongs to another parent',
     ops.readEvents({ sessionId: 'session-root', subagentChildSessionId: 'sess_dwf-actor' }),
     (error) => error.code === 'UNAUTHORIZED_SUBAGENT',
   )
+})
+
+function fakeLifecycle(overrides = {}) {
+  const calls = { touch: [], track: [], register: [], forget: [], archive: [] }
+  return {
+    calls,
+    lookupReuse: async () => undefined,
+    isArchived: () => false,
+    touch: (sessionId) => { calls.touch.push(sessionId) },
+    track: (sessionId, value) => { calls.track.push([sessionId, value]) },
+    registerReuse: (key, sessionId) => { calls.register.push([key, sessionId]) },
+    forget: (sessionId) => { calls.forget.push(sessionId) },
+    archiveIfSafe: async (sessionId) => { calls.archive.push(sessionId); return { archived: true, reason: 'test' } },
+    cleanupSessions: async (args) => ({ delegated: args }),
+    ...overrides,
+  }
+}
+
+test('createSession reuses a live binding and applies requested settings', async () => {
+  const lifecycle = fakeLifecycle({ lookupReuse: async () => ({ sessionId: 'old', existence: 'exists' }) })
+  const { ops, host } = build({ lifecycle })
+  const created = await ops.createSession({
+    reuseKey: 'job',
+    model: { provider: 'p', model: 'm2' },
+    interactionMode: 'mcp',
+  })
+  assert.equal(created.reused, true)
+  assert.equal(created.sessionId, 'old')
+  assert.equal(created.reuseKey, 'job')
+  assert.equal(host.calls.some(([name]) => name === 'create'), false)
+  assert.deepEqual(lifecycle.calls.register, [['job', 'old']])
+  assert.ok(lifecycle.calls.touch.includes('old'))
+})
+
+test('createSession drops a stale binding and creates a fresh session', async () => {
+  const lifecycle = fakeLifecycle({ lookupReuse: async () => undefined })
+  const { ops, host } = build({ lifecycle })
+  const created = await ops.createSession({ reuseKey: 'job' })
+  assert.equal(created.reused, false)
+  assert.equal(created.sessionId, 'new-session')
+  assert.equal(host.calls.some(([name]) => name === 'create'), true)
+  assert.deepEqual(lifecycle.calls.register, [['job', 'new-session']])
+})
+
+test('resetOnReuse archives the prior idle session and reports it', async () => {
+  const lifecycle = fakeLifecycle({ lookupReuse: async () => ({ sessionId: 'old', existence: 'exists' }) })
+  const { ops } = build({ lifecycle })
+  const created = await ops.createSession({ reuseKey: 'job', resetOnReuse: true })
+  assert.equal(created.reused, false)
+  assert.equal(created.resetPreviousSessionId, 'old')
+  assert.deepEqual(lifecycle.calls.archive, ['old'])
+})
+
+test('resetOnReuse refuses to discard a live/running/pinned previous session', async () => {
+  const lifecycle = fakeLifecycle({
+    lookupReuse: async () => ({ sessionId: 'busy', existence: 'exists' }),
+    archiveIfSafe: async () => ({ archived: false, reason: 'live' }),
+  })
+  const { ops, host } = build({ lifecycle })
+  await assert.rejects(
+    ops.createSession({ reuseKey: 'job', resetOnReuse: true }),
+    (error) => error.code === 'SESSION_BUSY',
+  )
+  assert.equal(host.calls.some(([name]) => name === 'create'), false)
+})
+
+test('ephemeral and idleArchiveMs track the created session', async () => {
+  const lifecycle = fakeLifecycle()
+  const { ops } = build({ lifecycle })
+  const created = await ops.createSession({ ephemeral: true })
+  assert.equal(created.ephemeral, true)
+  assert.equal(lifecycle.calls.track[0][0], 'new-session')
+  assert.equal(lifecycle.calls.track[0][1].ephemeral, true)
+  const byIdle = await ops.createSession({ idleArchiveMs: 1234 })
+  assert.equal(byIdle.ephemeral, true)
+  assert.equal(lifecycle.calls.track[1][1].idleArchiveMs, 1234)
+})
+
+test('send/wait/configure/fork touch lifecycle activity', async () => {
+  const lifecycle = fakeLifecycle()
+  const { ops } = build({ lifecycle })
+  await ops.sendMessage({ sessionId: 'a', text: 'hi', wait: false })
+  await ops.waitSession({ sessionId: 'a', timeoutMs: 1000 })
+  await ops.configureSession({ sessionId: 'a' })
+  await ops.forkSession({ sessionId: 'a' })
+  assert.ok(lifecycle.calls.touch.includes('a'))
+  assert.ok(lifecycle.calls.touch.includes('forked'))
+})
+
+test('statusResource exposes lifecycle summary and cleanup delegates', async () => {
+  const lifecycle = fakeLifecycle({ status: () => ({ tracked: 3, ephemeral: 1 }), cleanupSessions: async (args) => ({ delegated: args }) })
+  const { ops } = build({ lifecycle })
+  const status = await ops.statusResource()
+  assert.deepEqual(status.lifecycle, { tracked: 3, ephemeral: 1 })
+  const result = await ops.cleanupSessions({ dryRun: true })
+  assert.deepEqual(result, { delegated: { dryRun: true } })
 })
