@@ -30,12 +30,13 @@ export const ERROR_CODES = Object.freeze({
 })
 
 export const SERVER_NAME = 'dsh-mcp-bridge'
-export const SERVER_VERSION = '1.2.0'
+export const SERVER_VERSION = '1.3.0'
 
 const INSTRUCTIONS = [
   'Drives the running DeepSeek Harness desktop app: workspaces, sessions, prompts, models, permission presets, plan mode, slash commands, background jobs, and subagents.',
   'Start with dsh_list_workspaces, then dsh_list_sessions. Send work with dsh_send_message, which waits by default (`wait: true`) until the turn reaches "idle", raises "input-required", or hits the wait budget.',
   'CRITICAL MONITORING RULE: whenever ANY tool returns `turnSettled: false` or `monitoring.required: true` — dsh_send_message, dsh_wait_session, dsh_get_session, dsh_respond_interaction, dsh_run_command, dsh_manage_queue, dsh_cancel_session, dsh_prompt_subagent, dsh_interrupt_subagent (reasons include "timeout", "queued", "running", "input-required", "responded", "subagent-queued", "subagent-interrupted") — DO NOT stop or report completion; follow `monitoring.nextTool` with `monitoring.nextArgs`. Keep looping `dsh_wait_session` (or polling `dsh_list_subagents` for a subagent) and answering any pending approvals/questions with `dsh_list_pending_interactions` + `dsh_respond_interaction` until `reason` is "idle" and `turnSettled` is `true`.',
+  'CRITICAL SESSION HYGIENE RULE: (a) For a long-lived, multi-turn project or the same recurring task, ALWAYS pass a stable `reuseKey` to dsh_create_session (for example "repo-xxx-main") so later calls continue the same real session instead of opening a new blank one every time. (b) For one-off subtasks, code review, or short verification runs, pass `ephemeral: true` (optionally `idleArchiveMs`, for example 600000) and call `dsh_archive_session` when the work is done. (c) If dsh_create_session is called with NEITHER `reuseKey` NOR `ephemeral`, the server treats the new session as `ephemeral: true` by default (unless the operator disabled `defaultEphemeral`) and tracks it for idle archiving; only pass `ephemeral: false` when you deliberately need a resident session that is not bound to a reuseKey. Before creating anything, look for an existing session to reuse.',
   'Messages, tool calls, and assistant output you produce here appear live in the same session the desktop window shows.',
   'For long-lived MCP jobs use dsh_create_session with reuseKey (and ephemeral/idleArchiveMs when the session is disposable). Run dsh_cleanup_sessions with its default dryRun:true before any archive or confirmed delete.',
 ].join(' ')
@@ -53,9 +54,16 @@ const INSTRUCTIONS = [
  * @param {object} options - dependencies.
  * @param {{tools: object[], resources: object[], resourceTemplates: object[], callTool: Function, readResource: Function}} options.registry - tool catalog.
  * @param {{info: Function, warn: Function, error: Function, debug?: Function}} options.logger - host logger.
+ * @param {boolean} [options.toolListChanged] - advertise `tools.listChanged`.
+ * @param {string} [options.customInstructions] - operator guidance appended to the initialize instructions.
  * @returns {{handleMessage: Function, negotiate: Function, session: Function}} the handler.
  */
-export function createMcpProtocol({ registry, logger, toolListChanged = false }) {
+export function createMcpProtocol({ registry, logger, toolListChanged = false, customInstructions }) {
+  const operatorInstructions =
+    typeof customInstructions === 'string' && customInstructions !== ''
+      ? `${INSTRUCTIONS}\n\nOPERATOR CUSTOM INSTRUCTIONS:\n${customInstructions}`
+      : INSTRUCTIONS
+
   /**
    * Pick the protocol revision for one `initialize` request.
    *
@@ -130,7 +138,7 @@ export function createMcpProtocol({ registry, logger, toolListChanged = false })
           protocolVersion,
           capabilities: capabilities(),
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
-          instructions: INSTRUCTIONS,
+          instructions: operatorInstructions,
         })
       }
       case 'ping':

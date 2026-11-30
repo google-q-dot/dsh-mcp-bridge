@@ -1039,3 +1039,137 @@ test('statusResource exposes lifecycle summary and cleanup delegates', async () 
   const result = await ops.cleanupSessions({ dryRun: true })
   assert.deepEqual(result, { delegated: { dryRun: true } })
 })
+
+// ---------------------------------------------------------------- hygiene 1.3.0
+
+test('createSession with no reuseKey and no ephemeral defaults to ephemeral and explains it', async () => {
+  const lifecycle = fakeLifecycle()
+  const { ops } = build({ lifecycle })
+  const created = await ops.createSession({})
+  assert.equal(created.ephemeral, true)
+  assert.equal(created.ephemeralDefaulted, true)
+  assert.equal(created.idleArchiveMs, 900_000)
+  assert.match(created.hygieneHint, /automatically marked ephemeral/)
+  assert.match(created.hygieneHint, /dsh_archive_session/)
+  assert.equal(lifecycle.calls.track.length, 1)
+  assert.equal(lifecycle.calls.track[0][0], 'new-session')
+  assert.equal(lifecycle.calls.track[0][1].ephemeral, true)
+  assert.equal(lifecycle.calls.track[0][1].idleArchiveMs, 900_000)
+  assert.equal(lifecycle.calls.track[0][1].reuseKey, undefined)
+})
+
+test('createSession({ ephemeral: false }) opts out of the default fallback', async () => {
+  const lifecycle = fakeLifecycle()
+  const { ops } = build({ lifecycle })
+  const created = await ops.createSession({ ephemeral: false })
+  assert.equal(created.ephemeral, undefined)
+  assert.equal(created.ephemeralDefaulted, undefined)
+  assert.equal(created.hygieneHint, undefined)
+  assert.deepEqual(lifecycle.calls.track, [])
+})
+
+test('createSession({ reuseKey }) never triggers the default ephemeral fallback', async () => {
+  const freshLifecycle = fakeLifecycle({ lookupReuse: async () => undefined })
+  const fresh = await build({ lifecycle: freshLifecycle }).ops.createSession({ reuseKey: 'k' })
+  assert.equal(fresh.reused, false)
+  assert.equal(fresh.ephemeral, undefined)
+  assert.equal(fresh.ephemeralDefaulted, undefined)
+  assert.equal(fresh.hygieneHint, undefined)
+  assert.deepEqual(freshLifecycle.calls.track, [])
+
+  const reusedLifecycle = fakeLifecycle({ lookupReuse: async () => ({ sessionId: 'old', existence: 'exists' }) })
+  const reused = await build({ lifecycle: reusedLifecycle }).ops.createSession({ reuseKey: 'k' })
+  assert.equal(reused.reused, true)
+  assert.equal(reused.ephemeral, undefined)
+  assert.equal(reused.ephemeralDefaulted, undefined)
+  assert.equal(reused.hygieneHint, undefined)
+  assert.deepEqual(reusedLifecycle.calls.track, [])
+})
+
+test('config.defaultEphemeral false disables the createSession fallback', async () => {
+  const lifecycle = fakeLifecycle()
+  const { ops } = build({ lifecycle, config: { defaultEphemeral: false } })
+  const created = await ops.createSession({})
+  assert.equal(created.ephemeral, undefined)
+  assert.equal(created.ephemeralDefaulted, undefined)
+  assert.equal(created.hygieneHint, undefined)
+  assert.deepEqual(lifecycle.calls.track, [])
+})
+
+test('createSession rejects a non-boolean ephemeral instead of coercing it', async () => {
+  const { ops } = build()
+  for (const ephemeral of ['true', 1, null]) {
+    await assert.rejects(ops.createSession({ ephemeral }), (error) => {
+      assert.equal(error.code, 'BAD_REQUEST')
+      assert.match(error.message, /ephemeral must be a boolean/)
+      return true
+    })
+  }
+})
+
+test('ephemeral false with idleArchiveMs tracks idle archiving but not ephemeral', async () => {
+  const lifecycle = fakeLifecycle()
+  const { ops } = build({ lifecycle })
+  const created = await ops.createSession({ ephemeral: false, idleArchiveMs: 1234 })
+  assert.equal(created.ephemeral, false)
+  assert.equal(created.idleArchiveMs, 1234)
+  assert.equal(lifecycle.calls.track[0][1].ephemeral, false)
+  assert.equal(lifecycle.calls.track[0][1].idleArchiveMs, 1234)
+})
+
+test('sendMessage and waitSession remind the caller to archive a settled ephemeral session', async () => {
+  const lifecycle = fakeLifecycle({ isTrackedEphemeral: () => true })
+  const { ops } = build({ lifecycle })
+
+  const sent = await ops.sendMessage({ sessionId: 'a', text: 'hi' })
+  assert.equal(sent.reason, 'idle')
+  assert.equal(sent.turnSettled, true)
+  assert.match(sent.hygieneHint, /ephemeral session/)
+
+  const waited = await ops.waitSession({ sessionId: 'a', timeoutMs: 1000 })
+  assert.equal(waited.reason, 'idle')
+  assert.equal(waited.turnSettled, true)
+  assert.match(waited.hygieneHint, /dsh_archive_session/)
+})
+
+test('the ephemeral hint is omitted for ordinary sessions and unsettled turns', async () => {
+  const ordinary = fakeLifecycle({ isTrackedEphemeral: () => false })
+  const { ops } = build({ lifecycle: ordinary })
+  assert.equal((await ops.sendMessage({ sessionId: 'a', text: 'hi' })).hygieneHint, undefined)
+  assert.equal((await ops.waitSession({ sessionId: 'a', timeoutMs: 1000 })).hygieneHint, undefined)
+
+  // A timeout leaves the turn unsettled; the hint must wait for a settled idle.
+  const unsettled = fakeLifecycle({ isTrackedEphemeral: () => true })
+  const overrides = {
+    wait: async (request, signal) => {
+      requireSignal(signal, 'wait')
+      return {
+        reason: 'timeout',
+        state: { cursor: 12, active: false, running: true, queue: [], pendingInput: [] },
+        output: { records: [], truncated: false },
+      }
+    },
+  }
+  const pending = build({ lifecycle: unsettled, overrides })
+  const sent = await pending.ops.sendMessage({ sessionId: 'a', text: 'hi', timeoutMs: 1000 })
+  assert.equal(sent.turnSettled, false)
+  assert.equal(sent.hygieneHint, undefined)
+  const waited = await pending.ops.waitSession({ sessionId: 'a', timeoutMs: 1000 })
+  assert.equal(waited.turnSettled, false)
+  assert.equal(waited.hygieneHint, undefined)
+
+  // wait: false returns a queued acknowledgement before any wait happens.
+  const queued = await pending.ops.sendMessage({ sessionId: 'a', text: 'hi', wait: false })
+  assert.equal(queued.waitSkipped, true)
+  assert.equal(queued.hygieneHint, undefined)
+})
+
+test('listCapabilities returns callerGuidelines only when customInstructions is configured', async () => {
+  const plain = build()
+  assert.equal((await plain.ops.listCapabilities({})).callerGuidelines, undefined)
+
+  const configured = build({ config: { customInstructions: 'Prefer short answers.' } })
+  const result = await configured.ops.listCapabilities({})
+  assert.equal(result.callerGuidelines, 'Prefer short answers.')
+  assert.ok(result.models)
+})

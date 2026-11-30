@@ -471,6 +471,28 @@ export function createOps({ ctx, config, gate, logger, life, lifecycle }) {
   }
 
   /**
+   * Add the session-hygiene reminder to a settled idle wait when the session is
+   * tracked as ephemeral.
+   *
+   * The reminder is deliberately a nudge, not a side effect: archiving here
+   * would race a caller that wants one more turn. A caller that is finished
+   * calls `dsh_archive_session`; otherwise the idle sweeper archives it.
+   *
+   * @param {object} result - annotated wait outcome (sendMessage or waitSession result).
+   * @param {string} sessionId - session the wait targeted.
+   * @returns {object} the same result, plus `hygieneHint` when applicable.
+   */
+  function attachEphemeralIdleHint(result, sessionId) {
+    if (result?.reason !== 'idle' || result.turnSettled !== true || result.waitSkipped === true) return result
+    if (lifecycle?.isTrackedEphemeral?.(sessionId) !== true) return result
+    return {
+      ...result,
+      hygieneHint:
+        'This ephemeral session has settled and is idle. Call dsh_archive_session now if the work is finished; otherwise it will be archived automatically once it stays idle.',
+    }
+  }
+
+  /**
    * Read one session's settlement after an action that may have resumed work.
    *
    * Unlike `waitForSession` this never blocks: it snapshots the passive state and turns it
@@ -942,7 +964,7 @@ export function createOps({ ctx, config, gate, logger, life, lifecycle }) {
       reuseKey,
       reuseExisting = true,
       resetOnReuse = false,
-      ephemeral = false,
+      ephemeral,
       idleArchiveMs,
     } = {}) {
       if (workspaceId !== undefined && directory !== undefined) {
@@ -953,6 +975,9 @@ export function createOps({ ctx, config, gate, logger, life, lifecycle }) {
       }
       if (resetOnReuse === true && (typeof reuseKey !== 'string' || reuseKey.trim() === '')) {
         throw new OpsError('BAD_REQUEST', 'resetOnReuse requires reuseKey')
+      }
+      if (ephemeral !== undefined && typeof ephemeral !== 'boolean') {
+        throw new OpsError('BAD_REQUEST', 'ephemeral must be a boolean')
       }
       let requestedIdle
       if (idleArchiveMs !== undefined) {
@@ -1007,16 +1032,29 @@ export function createOps({ ctx, config, gate, logger, life, lifecycle }) {
       }
       Object.assign(applied, await applySessionSettings(sessionId, { model, permissionPreset, planMode, interactionMode }, config.maxWaitMs))
       if (key !== undefined) lifecycle?.registerReuse?.(key, sessionId)
-      const effectiveIdle = requestedIdle ?? (ephemeral === true ? config.ephemeralIdleArchiveMs : 0)
-      const tracking = ephemeral === true || effectiveIdle > 0
-      if (tracking) lifecycle?.track?.(sessionId, { ephemeral: true, idleArchiveMs: effectiveIdle, ...(key === undefined ? {} : { reuseKey: key }) })
+      // Session hygiene fallback: a caller that declared neither intent (no
+      // reuseKey, no ephemeral) gets an ephemeral session, so an external agent
+      // cannot quietly grow the session list. `ephemeral: false` and reuseKey
+      // both opt out explicitly.
+      const defaultedEphemeral = ephemeral === undefined && key === undefined && config.defaultEphemeral !== false
+      const isEphemeral = ephemeral === true || defaultedEphemeral
+      const effectiveIdle = requestedIdle ?? (isEphemeral ? config.ephemeralIdleArchiveMs : 0)
+      const tracking = isEphemeral || effectiveIdle > 0
+      if (tracking) lifecycle?.track?.(sessionId, { ephemeral: isEphemeral, idleArchiveMs: effectiveIdle, ...(key === undefined ? {} : { reuseKey: key }) })
       return {
         sessionId,
         agentPreset: created.agentPreset,
         reused: false,
         ...(key === undefined ? {} : { reuseKey: key }),
         ...(previous?.reset === true ? { resetPreviousSessionId: previous.sessionId } : {}),
-        ...(tracking ? { ephemeral: true, idleArchiveMs: effectiveIdle } : {}),
+        ...(tracking ? { ephemeral: isEphemeral, idleArchiveMs: effectiveIdle } : {}),
+        ...(defaultedEphemeral
+          ? {
+              ephemeralDefaulted: true,
+              hygieneHint:
+                'Neither reuseKey nor ephemeral was specified, so this session was automatically marked ephemeral and will auto-archive when idle. Pass reuseKey for recurring tasks, ephemeral: false to keep it open, or call dsh_archive_session when finished.',
+            }
+          : {}),
         applied,
         state: plain(await stateOf(sessionId, 30_000)),
       }
@@ -1105,6 +1143,9 @@ export function createOps({ ctx, config, gate, logger, life, lifecycle }) {
           }
         }
         result.commands = await this.listCommands({ sessionId })
+      }
+      if (typeof config.customInstructions === 'string' && config.customInstructions !== '') {
+        result.callerGuidelines = config.customInstructions
       }
       return result
     },
@@ -1208,7 +1249,7 @@ export function createOps({ ctx, config, gate, logger, life, lifecycle }) {
           }
         }
         const waited = await waitForSession({ sessionId, afterSeq: before.cursor, timeoutMs: budget, maxMessages })
-        return { accepted: true, requestId, sessionId, cursorBefore: before.cursor, ...waited }
+        return attachEphemeralIdleHint({ accepted: true, requestId, sessionId, cursorBefore: before.cursor, ...waited }, sessionId)
       } finally {
         for (const release of releases) release()
       }
@@ -1236,7 +1277,10 @@ export function createOps({ ctx, config, gate, logger, life, lifecycle }) {
         // dwf run is still driving its actors. This keeps the waiting caller
         // oriented without forcing it to spend a model turn.
         const activeWorkflowRuns = await workflowProgressOf(sessionId)
-        return { sessionId, ...result, ...(activeWorkflowRuns === undefined ? {} : { activeWorkflowRuns }) }
+        return attachEphemeralIdleHint(
+          { sessionId, ...result, ...(activeWorkflowRuns === undefined ? {} : { activeWorkflowRuns }) },
+          sessionId,
+        )
       } finally {
         for (const release of releases) release()
       }

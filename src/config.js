@@ -40,6 +40,21 @@ export const DEFAULT_CONFIG = Object.freeze({
   ephemeralSweepIntervalMs: 60 * 1000,
   /** Maximum tracked ephemeral sessions; the oldest idle ones are archived first. */
   maxEphemeralSessions: 50,
+  /**
+   * Whether a session created with neither `reuseKey` nor `ephemeral` is
+   * tracked as ephemeral anyway and auto-archived when idle.
+   *
+   * This is the server-side fallback of the session hygiene rule: an external
+   * agent that forgets to declare intent still cannot grow the session list
+   * without bound. `false` restores the old "create a plain session" default.
+   */
+  defaultEphemeral: true,
+  /**
+   * Extra operator guidance appended to the MCP `initialize` instructions.
+   * Bounded to 4096 characters; also exposed by `dsh_list_capabilities` as
+   * `callerGuidelines`.
+   */
+  customInstructions: undefined,
   /** Whether subagent tools are advertised. */
   exposeSubagents: true,
   /**
@@ -98,6 +113,46 @@ function readBoolean(raw, key, { fallback, warnings }) {
     return fallback
   }
   return value
+}
+
+/** Hard ceiling for {@link DEFAULT_CONFIG.customInstructions}. */
+const MAX_CUSTOM_INSTRUCTIONS = 4096
+
+/**
+ * Read the optional operator instructions, as one string or a list of lines.
+ *
+ * Never throws: a bad type is ignored with a warning, blank text means "not
+ * configured", and over-long text is truncated instead of rejected so a
+ * slightly too chatty operator still gets their guidance injected.
+ *
+ * @param {object} raw - the Loader row config.
+ * @param {string} key - config key to read (`customInstructions`).
+ * @param {{warnings: string[]}} options - diagnostics sink.
+ * @returns {string | undefined} trimmed, bounded instructions, or undefined.
+ */
+function readCustomInstructions(raw, key, { warnings }) {
+  const value = raw[key]
+  if (value === undefined) return undefined
+  let text
+  if (typeof value === 'string') {
+    text = value
+  } else if (Array.isArray(value)) {
+    if (!value.every((line) => typeof line === 'string')) {
+      warnings.push(`config.${key}: expected a string or an array of strings, ignoring it`)
+      return undefined
+    }
+    text = value.join('\n')
+  } else {
+    warnings.push(`config.${key}: expected a string or an array of strings, ignoring it`)
+    return undefined
+  }
+  const trimmed = text.trim()
+  if (trimmed === '') return undefined
+  if (trimmed.length > MAX_CUSTOM_INSTRUCTIONS) {
+    warnings.push(`config.${key}: ${trimmed.length} characters exceeds ${MAX_CUSTOM_INSTRUCTIONS}, truncating to ${MAX_CUSTOM_INSTRUCTIONS}`)
+    return trimmed.slice(0, MAX_CUSTOM_INSTRUCTIONS)
+  }
+  return trimmed
 }
 
 /**
@@ -180,6 +235,8 @@ export function normalizeConfig(raw) {
       ephemeralIdleArchiveMs,
       ephemeralSweepIntervalMs,
       maxEphemeralSessions,
+      defaultEphemeral: readBoolean(source, 'defaultEphemeral', { fallback: DEFAULT_CONFIG.defaultEphemeral, warnings }),
+      customInstructions: readCustomInstructions(source, 'customInstructions', { warnings }),
       exposeSubagents: readBoolean(source, 'exposeSubagents', { fallback: DEFAULT_CONFIG.exposeSubagents, warnings }),
       exposeZcodeTools: readExposeZcodeTools(source.exposeZcodeTools, warnings),
     },

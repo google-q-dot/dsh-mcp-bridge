@@ -179,6 +179,8 @@ Tool text is compact JSON (no pretty-printing), and `dsh_get_session` / `dsh_con
 
 ## Session lifecycle
 
+In 1.3.0, use a stable `reuseKey` for recurring work and `ephemeral: true` for one-off work; archive disposable sessions when finished. When both fields are omitted, `defaultEphemeral` defaults to true, so the new session is tracked as ephemeral and returns a hygiene hint. Pass `ephemeral: false` for an unkeyed resident session, or disable the fallback in configuration. The sweeper only archives eligible cold sessions; it does not stop active work.
+
 `mcp-bridge-state.json` has one owner per bridge instance: a serialized read-modify-write store for `modes`, `reuseKeys`, and `tracked`. Before mutation it reloads the file if its signature changed, and the gate updates one mode key rather than replacing the entire namespace; this preserves sequential hot-reload or external edits. The file stays version `1` and mode `0600`; failed writes log a warning. This is not a cross-process file lock, so simultaneous writes from independent processes are not guaranteed to merge.
 
 At startup and periodically (every five sweeper intervals), orphan GC checks every mode/reuse/tracked session with `sessionPersistence.stat(id)` — an exact lookup, not a UI list page. Only an exact miss is removed; storage errors are treated as unknown and keep the entry. A reused session is unarchived and re-touched instead of duplicated. The background sweeper archives only cold, idle, unpinned, pending-free ephemeral sessions, then enforces `maxEphemeralSessions` oldest-first; its timer is `unref()`ed and cleared on unload.
@@ -199,6 +201,8 @@ The row accepts these keys. Validation never throws: an unusable value is replac
 | `defaultWaitMs` | `30000` | Wait budget when the caller omits `timeoutMs`, `1000`–`3600000`, additionally clamped to `maxWaitMs`. |
 | `discoveryPath` | `$DSH_HOME/mcp-bridge.json` | Absolute path of the published record. |
 | `statePath` | `$DSH_HOME/mcp-bridge-state.json` | Absolute path of the shared state file: interaction modes, `reuseKeys`, and ephemeral tracking (mode `0600`). |
+| `defaultEphemeral` | `true` | Default unkeyed sessions to ephemeral when the caller omits both `reuseKey` and `ephemeral`. |
+| `customInstructions` | unset | Operator guidance as a string or list of strings, trimmed and capped at 4096 characters; included in MCP initialize instructions and `callerGuidelines`. |
 | `ephemeralIdleArchiveMs` | `900000` | Idle age before an ephemeral session is auto-archived; `0` means immediately when idle, maximum 7 days. |
 | `ephemeralSweepIntervalMs` | `60000` | Sweeper interval; `0` disables the timer. Startup GC still runs. |
 | `maxEphemeralSessions` | `50` | Cap on tracked ephemeral sessions; the oldest idle ones are archived first. `0` disables the cap. |

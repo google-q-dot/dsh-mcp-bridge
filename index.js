@@ -72,7 +72,7 @@ export function apply(ctx, rawConfig) {
       }
     }
     const registry = createToolRegistry({ ops, gate, config, logger, getZcodeService })
-    const protocol = createMcpProtocol({ registry, logger, toolListChanged: true })
+    const protocol = createMcpProtocol({ registry, logger, toolListChanged: true, customInstructions: config.customInstructions })
     const bridge = createHttpBridge({ config: runtimeConfig, registry, protocol, token, instanceId, logger })
 
     // The workflow plugin may load after this one (or be hot-reloaded). The
@@ -126,4 +126,4 @@ export function apply(ctx, rawConfig) {
     }
   }, 'mcp-bridge: loopback endpoint and interaction gate')
 }
-// Live E2E build marker: 1.2.0 audited.
+

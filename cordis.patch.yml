@@ -13,6 +13,9 @@
         # 'auto' = expose the five workflow tools only while
         # @local/dsh-workflow-zcode provides the zcodeWorkflow service.
         exposeZcodeTools: auto
+        # defaultEphemeral: true  # no reuseKey/ephemeral: track as ephemeral by default
+        # customInstructions: |  # optional operator guidance; string or list, max 4096 characters
+        #   Reuse project sessions whenever possible.
         # ephemeralIdleArchiveMs: 900000
         # ephemeralSweepIntervalMs: 60000
         # maxEphemeralSessions: 50

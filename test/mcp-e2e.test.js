@@ -46,10 +46,10 @@ function createStubRegistry({ slowMs = 0 } = {}) {
   }
 }
 
-async function startBridge({ streamGraceMs } = {}) {
+async function startBridge({ streamGraceMs, customInstructions } = {}) {
   const logger = quietLogger()
   const registry = createStubRegistry({ slowMs: 250 })
-  const protocol = createMcpProtocol({ registry, logger })
+  const protocol = createMcpProtocol({ registry, logger, ...(customInstructions === undefined ? {} : { customInstructions }) })
   const config = normalizeConfig({ port: 0 }).config
   const bridge = createHttpBridge({
     config,
@@ -141,13 +141,29 @@ test('initialize negotiates the protocol version and assigns a session', async (
   assert.equal(result.protocolVersion, LATEST_PROTOCOL_VERSION)
   assert.deepEqual(result.capabilities.tools, { listChanged: false })
   assert.equal(result.serverInfo.name, 'dsh-mcp-bridge')
+  assert.equal(result.serverInfo.version, '1.3.0')
   assert.match(result.instructions, /dsh_send_message/)
+  assert.match(result.instructions, /CRITICAL SESSION HYGIENE RULE/)
+  assert.match(result.instructions, /reuseKey/)
+  assert.equal(result.instructions.includes('OPERATOR CUSTOM INSTRUCTIONS'), false, 'no custom instructions are configured on the shared bridge')
 
   const older = await rpc(shared.base, { jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2024-11-05' } })
   assert.equal(older.json.result.protocolVersion, '2024-11-05')
   const unknown = await rpc(shared.base, { jsonrpc: '2.0', id: 3, method: 'initialize', params: { protocolVersion: '1999-01-01' } })
   assert.equal(unknown.json.result.protocolVersion, LATEST_PROTOCOL_VERSION)
   assert.ok(sessionId)
+})
+
+test('initialize appends operator custom instructions when configured', async () => {
+  const configured = await startBridge({ customInstructions: 'Prefer terse replies.\nAsk before deleting.' })
+  try {
+    const { result } = await initialize(configured.base)
+    assert.equal(result.serverInfo.version, '1.3.0')
+    assert.match(result.instructions, /CRITICAL SESSION HYGIENE RULE/)
+    assert.match(result.instructions, /\n\nOPERATOR CUSTOM INSTRUCTIONS:\nPrefer terse replies\.\nAsk before deleting\.$/)
+  } finally {
+    await configured.bridge.close()
+  }
 })
 
 test('notifications are accepted without a response body', async () => {
@@ -328,7 +344,7 @@ test('close() does not wait for parked keep-alive or streaming sockets', async (
 test('real tool registry advertises wait default true, mandatory monitoring instructions, and blocks on omitted wait', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-e2e-real-'))
   const logger = quietLogger()
-  const config = normalizeConfig({ port: 0 }).config
+  const config = normalizeConfig({ port: 0, customInstructions: 'Operator: keep output short.' }).config
   let waitCalls = 0
   const ctx = createMockContext({
     logger,
@@ -345,6 +361,7 @@ test('real tool registry advertises wait default true, mandatory monitoring inst
           }
         },
         events: async () => ({ cursor: 7, hasMore: false, records: [] }),
+        modelCatalog: async () => ({ default: { provider: 'p', model: 'm' }, routableProviders: ['p'], groups: [], failures: [] }),
       },
     },
   })
@@ -352,20 +369,33 @@ test('real tool registry advertises wait default true, mandatory monitoring inst
   const life = new AbortController()
   const ops = createOps({ ctx, config, gate, logger, life })
   const registry = createToolRegistry({ ops, gate, config, logger })
-  const protocol = createMcpProtocol({ registry, logger })
+  const protocol = createMcpProtocol({ registry, logger, customInstructions: config.customInstructions })
   const bridge = createHttpBridge({ config, registry, protocol, token: TOKEN, instanceId: 'real-reg', logger })
   const endpoint = await bridge.start()
   const base = `http://127.0.0.1:${endpoint.port}`
 
   try {
     const { sessionId, result: init } = await initialize(base)
+    assert.equal(init.serverInfo.version, '1.3.0')
     assert.match(init.instructions, /wait: true/)
     assert.match(init.instructions, /dsh_wait_session/)
     assert.match(init.instructions, /turnSettled: false/)
+    assert.match(init.instructions, /CRITICAL SESSION HYGIENE RULE/)
+    assert.match(init.instructions, /OPERATOR CUSTOM INSTRUCTIONS:\nOperator: keep output short\.$/)
 
     const listed = await rpc(base, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, { sessionId })
     const sendTool = listed.json.result.tools.find((tool) => tool.name === 'dsh_send_message')
     assert.equal(sendTool.inputSchema.properties.wait.default, true)
+    const createTool = listed.json.result.tools.find((tool) => tool.name === 'dsh_create_session')
+    assert.match(createTool.description, /^SESSION HYGIENE RULE/)
+    assert.equal(createTool.inputSchema.properties.ephemeral.type, 'boolean')
+
+    const capabilities = await rpc(
+      base,
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'dsh_list_capabilities', arguments: {} } },
+      { sessionId },
+    )
+    assert.equal(capabilities.json.result.structuredContent.callerGuidelines, 'Operator: keep output short.')
 
     const called = await rpc(
       base,

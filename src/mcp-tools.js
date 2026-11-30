@@ -78,7 +78,7 @@ export function createToolRegistry({ ops, gate, config, logger, getZcodeService 
       name: 'dsh_list_sessions',
       title: 'List sessions',
       description:
-        'List visible sessions, newest activity first. Rows carry only light metadata: projections are omitted unless `includeProjections` is true, and even then only a small title/plan/permissions subset is added (conversation-sized diagnostics are dropped). Pass `query` to restrict to sessions whose log contains a literal string, or `workspaceId` to one workspace. Subagent children are hidden unless `includeSubagents` is true.',
+        'List visible sessions, newest activity first. Rows carry only light metadata: projections are omitted unless `includeProjections` is true, and even then only a small title/plan/permissions subset is added (conversation-sized diagnostics are dropped). Pass `query` to restrict to sessions whose log contains a literal string, or `workspaceId` to one workspace. Subagent children are hidden unless `includeSubagents` is true. SEARCH FIRST: before calling dsh_create_session, list/search here and reuse an existing session (or its `reuseKey`) instead of adding another blank one.',
       inputSchema: objectSchema({
         workspaceId: { type: 'string', description: 'Only sessions in this workspace.' },
         query: { type: 'string', description: 'Literal text to search for in session content.' },
@@ -113,7 +113,7 @@ export function createToolRegistry({ ops, gate, config, logger, getZcodeService 
       name: 'dsh_create_session',
       title: 'Create session',
       description:
-        'Create a session (in a workspace or a bare cwd), then optionally rename it and apply a model, permission preset, plan mode, or interaction mode. `workspaceId` and `cwd` are mutually exclusive.',
+        'SESSION HYGIENE RULE (read before every call): for a long-lived, multi-turn project or the same recurring task, pass a stable `reuseKey` (for example "repo-xxx-main") so later calls continue the same real session instead of opening a new blank one. For one-off subtasks, code review, or short verification, pass `ephemeral: true` (optionally `idleArchiveMs`, for example 600000) and call `dsh_archive_session` when the work is finished. If you pass NEITHER `reuseKey` NOR `ephemeral`, the server defaults the new session to `ephemeral: true` (the config fallback `defaultEphemeral`) and auto-archives it when idle; the result then says `ephemeralDefaulted: true` with a `hygieneHint`. Pass `ephemeral: false` explicitly only when you deliberately need a resident session that is not bound to a reuseKey. Create a session only after dsh_list_sessions shows nothing reusable — then optionally rename it and apply a model, permission preset, plan mode, or interaction mode. `workspaceId` and `cwd` are mutually exclusive.',
       inputSchema: objectSchema({
         workspaceId: { type: 'string', description: 'Workspace to place the session in.' },
         cwd: { type: 'string', description: 'Working directory instead of a workspace.' },
@@ -123,11 +123,23 @@ export function createToolRegistry({ ops, gate, config, logger, getZcodeService 
         permissionPreset: { type: 'string', description: 'Permission preset name, e.g. read-only, workspace-write, danger-full-access.' },
         planMode: { type: 'boolean', description: 'Start in plan mode.' },
         interactionMode: INTERACTION_MODE,
-        reuseKey: { type: 'string', description: 'Logical key: reuse the same real session across MCP calls instead of creating another one.' },
+        reuseKey: {
+          type: 'string',
+          description:
+            'Stable logical key for a recurring project or task (e.g. "repo-xxx-main"): later calls continue the same real session instead of creating another one. Always prefer this for long-lived work. A session created with a reuseKey is never auto-marked ephemeral by the default fallback.',
+        },
         reuseExisting: { type: 'boolean', description: 'Reuse the session bound to reuseKey when it still exists (default true).' },
         resetOnReuse: { type: 'boolean', description: 'Archive the previous idle session bound to reuseKey and create a fresh one (default false).' },
-        ephemeral: { type: 'boolean', description: 'Track this session for automatic idle archiving.' },
-        idleArchiveMs: { type: 'number', description: 'Idle age before an ephemeral session is auto-archived; defaults to the plugin setting.' },
+        ephemeral: {
+          type: 'boolean',
+          description:
+            'For one-off subtasks, code review, or short verification: track this session for automatic idle archiving, then call dsh_archive_session when done. When omitted together with reuseKey, the server defaults it to true unless the plugin config sets defaultEphemeral: false; pass false explicitly only for a resident session without a reuseKey.',
+        },
+        idleArchiveMs: {
+          type: 'number',
+          description:
+            'Idle age for tracked sessions (e.g. 600000); defaults to the plugin ephemeralIdleArchiveMs for ephemeral sessions. A positive value enables tracking; only sessions marked ephemeral are eligible for automatic idle archiving.',
+        },
       }),
       handler: async (args) => await ops.createSession(args),
     },
@@ -192,7 +204,7 @@ export function createToolRegistry({ ops, gate, config, logger, getZcodeService 
       name: 'dsh_list_capabilities',
       title: 'List capabilities',
       description:
-        'Read the routable model catalog, agent presets, permission presets, and — when `sessionId` is given — the slash commands and current permission preset visible to that session.',
+        'Read the routable model catalog, agent presets, permission presets, and — when `sessionId` is given — the slash commands and current permission preset visible to that session. When the plugin config sets `customInstructions`, the result also returns them as `callerGuidelines`; follow those operator instructions.',
       inputSchema: objectSchema({ sessionId: { type: 'string', description: 'Optional session whose visible commands should be listed.' } }),
       handler: async (args) => await ops.listCapabilities(args),
     },
@@ -221,7 +233,7 @@ export function createToolRegistry({ ops, gate, config, logger, getZcodeService 
       name: 'dsh_send_message',
       title: 'Send message',
       description:
-        'Send a user message to a session — the same message the desktop window would show. Wait is ENABLED BY DEFAULT (`wait: true`), so the call blocks until the turn reaches "idle", raises "input-required", or hits `timeoutMs`, routing any mid-turn approval or question to the MCP client. If `turnSettled` is false (including `reason: "timeout"`, `"input-required"`, or explicit `wait: false` returning `reason: "queued"`), you MUST keep monitoring via `monitoring.nextTool` (`dsh_wait_session` / `dsh_respond_interaction`) until `reason` is `"idle"` and `turnSettled` is `true`.',
+        'Send a user message to a session — the same message the desktop window would show. Wait is ENABLED BY DEFAULT (`wait: true`), so the call blocks until the turn reaches "idle", raises "input-required", or hits `timeoutMs`, routing any mid-turn approval or question to the MCP client. If `turnSettled` is false (including `reason: "timeout"`, `"input-required"`, or explicit `wait: false` returning `reason: "queued"`), you MUST keep monitoring via `monitoring.nextTool` (`dsh_wait_session` / `dsh_respond_interaction`) until `reason` is `"idle"` and `turnSettled` is `true`. For a one-off ephemeral session, call `dsh_archive_session` once the work is done instead of leaving it idle; a settled ephemeral reply carries a `hygieneHint` saying so.',
       inputSchema: objectSchema(
         {
           sessionId: SESSION_ID,

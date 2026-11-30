@@ -74,3 +74,49 @@ test('lifecycle defaults and integer validation', () => {
   assert.equal(bad.config.maxEphemeralSessions, DEFAULT_CONFIG.maxEphemeralSessions)
   assert.equal(bad.warnings.filter((line) => line.toLowerCase().includes('ephemeral')).length, 3)
 })
+
+test('defaultEphemeral defaults on and can be turned off', () => {
+  assert.equal(DEFAULT_CONFIG.defaultEphemeral, true)
+  assert.equal(normalizeConfig({}).config.defaultEphemeral, true)
+  assert.equal(normalizeConfig({ defaultEphemeral: false }).config.defaultEphemeral, false)
+
+  const bad = normalizeConfig({ defaultEphemeral: 'no' })
+  assert.equal(bad.config.defaultEphemeral, true)
+  assert.ok(bad.warnings.some((warning) => warning.includes('defaultEphemeral') && warning.includes('boolean')))
+})
+
+test('customInstructions accepts a string or a list of strings', () => {
+  assert.equal(DEFAULT_CONFIG.customInstructions, undefined)
+  assert.equal(normalizeConfig({}).config.customInstructions, undefined)
+
+  assert.equal(normalizeConfig({ customInstructions: '  Keep replies short.  ' }).config.customInstructions, 'Keep replies short.')
+
+  const lines = normalizeConfig({ customInstructions: ['Line one', 'Line two'] })
+  assert.equal(lines.config.customInstructions, 'Line one\nLine two')
+  assert.deepEqual(lines.warnings, [])
+
+  assert.equal(normalizeConfig({ customInstructions: ['only'] }).config.customInstructions, 'only')
+})
+
+test('customInstructions ignores blank, wrong types, and mixed arrays', () => {
+  assert.equal(normalizeConfig({ customInstructions: '   ' }).config.customInstructions, undefined)
+  assert.equal(normalizeConfig({ customInstructions: [] }).config.customInstructions, undefined)
+
+  for (const value of [42, true, { text: 'x' }, null, ['ok', 7]]) {
+    const { config, warnings } = normalizeConfig({ customInstructions: value })
+    assert.equal(config.customInstructions, undefined, `expected ${JSON.stringify(value)} to be ignored`)
+    assert.ok(warnings.some((warning) => warning.includes('customInstructions')), `expected a warning for ${JSON.stringify(value)}`)
+  }
+})
+
+test('customInstructions is truncated to 4096 characters with one warning', () => {
+  const long = 'x'.repeat(5000)
+  const { config, warnings } = normalizeConfig({ customInstructions: long })
+  assert.equal(config.customInstructions.length, 4096)
+  assert.equal(warnings.filter((warning) => warning.includes('customInstructions')).length, 1)
+  assert.ok(warnings[0].includes('exceeds 4096'))
+
+  const exact = normalizeConfig({ customInstructions: 'y'.repeat(4096) })
+  assert.equal(exact.config.customInstructions.length, 4096)
+  assert.deepEqual(exact.warnings, [])
+})
