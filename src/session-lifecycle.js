@@ -595,6 +595,27 @@ export function createSessionLifecycle({ ctx, config, gate, stateStore, logger, 
     return total
   }
 
+  async function dropProjectionCache(sessionId) {
+    const id = String(sessionId)
+    const bare = id.startsWith('session-') ? id.slice(8) : id
+    const keys = [...new Set([id, bare, `session-${bare}`])]
+    try {
+      const storageDomain = optionalService('storageDomain')
+      const domain = storageDomain?.get?.('session_projcache')
+      const table = domain?.table?.('sessions')
+      if (table == null) return
+      if (typeof table.deleteMany === 'function') {
+        await table.deleteMany(keys)
+      } else if (typeof table.delete === 'function') {
+        for (const key of keys) {
+          try { await table.delete(key) } catch { /* best effort */ }
+        }
+      }
+    } catch (error) {
+      logger?.warn?.('mcp-bridge: session %s was deleted but projection cache cleanup failed: %s', sessionId, error?.message ?? error)
+    }
+  }
+
   async function deleteStoredSession(sessionId, location) {
     const persistence = optionalService('sessionPersistence')
     if (typeof persistence?.stat !== 'function') {
@@ -657,14 +678,23 @@ export function createSessionLifecycle({ ctx, config, gate, stateStore, logger, 
       stateCleanupFailed = true
       logger?.warn?.('mcp-bridge: session %s was deleted but state cleanup failed: %s', sessionId, error?.message ?? error)
     }
+    // Remove derived projection cache through the host storageDomain write chain
+    // and notify connected clients before workspace updates broadcast, so cold
+    // deleted sessions never resurface under "Ungrouped" in the desktop sidebar.
+    await dropProjectionCache(sessionId)
+    try {
+      ctx.emit?.('api-session/removed', String(sessionId))
+    } catch (error) {
+      logger?.warn?.('mcp-bridge: session %s was deleted but removal broadcast failed: %s', sessionId, error?.message ?? error)
+    }
     try {
       const registry = workspaceRegistry()
-      try { await registry?.unarchiveSession?.(sessionId) } catch { /* best effort */ }
-      try { await registry?.unpinSession?.(sessionId) } catch { /* best effort */ }
       for (const workspace of registry?.list?.() ?? []) {
         if (!(workspace.sessionIds ?? []).map(String).includes(String(sessionId))) continue
         try { await workspace.detachSession?.(sessionId) } catch { /* best effort */ }
       }
+      try { await registry?.unpinSession?.(sessionId) } catch { /* best effort */ }
+      try { await registry?.unarchiveSession?.(sessionId) } catch { /* best effort */ }
     } catch (error) {
       logger?.warn?.('mcp-bridge: session %s was deleted but registry cleanup failed: %s', sessionId, error?.message ?? error)
     }
