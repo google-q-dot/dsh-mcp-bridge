@@ -70,11 +70,11 @@ function fixture({ rows, overrides = {} } = {}) {
   const agents = { get: (id) => (rows.find((row) => row.sessionId === id && row.live) ? { id } : undefined), ...overrides.agents }
   const gate = { hasPending: (id) => rows.find((row) => row.sessionId === id)?.pending === true, reloadState: () => {}, ...overrides.gate }
   const logger = quietLogger()
-  const ctx = createMockContext({ services: { workspaceRegistry, sessionPersistence: persistence, sessionController: controller, agents }, logger })
+  const ctx = createMockContext({ services: { workspaceRegistry, sessionPersistence: persistence, sessionController: controller, agents, ...(overrides.storageDomain ? { storageDomain: overrides.storageDomain } : {}) }, logger })
   const stateStore = createStateStore({ path: join(home, 'state.json'), logger })
   const config = normalizeConfig({ ephemeralIdleArchiveMs: 100, ephemeralSweepIntervalMs: 0 }).config
   const lifecycle = createSessionLifecycle({ ctx, config, gate, stateStore, logger, now: () => 10_000 })
-  return { home, sessionsRoot, locations, archived, registryCalls, workspaceRegistry, persistence, controller, agents, gate, stateStore, lifecycle, rows }
+  return { home, sessionsRoot, locations, archived, registryCalls, workspaceRegistry, persistence, controller, agents, gate, stateStore, lifecycle, rows, ctx }
 }
 
 test('cleanup dry-run reports eligible sessions without mutating', async () => {
@@ -336,4 +336,83 @@ test('onlySubagents ignores null and empty parent ids on root sessions', async (
   })
   const result = await f.lifecycle.cleanupSessions({ dryRun: true, onlySubagents: true })
   assert.deepEqual(result.results.map((row) => row.sessionId).sort(), ['sub-origin', 'sub-parent'])
+})
+
+test('delete drops session_projcache entries and emits api-session/removed before workspace updates', async () => {
+  const order = []
+  const deletedCacheKeys = []
+  const sessionId = 'session-abc123'
+  const f = fixture({
+    rows: [{ sessionId, updatedAt: 1, archived: true }],
+    overrides: {
+      storageDomain: {
+        get: (name) => (name === 'session_projcache' ? {
+          table: (tableName) => (tableName === 'sessions' ? {
+            deleteMany: async (keys) => {
+              order.push('projcache')
+              deletedCacheKeys.push(...keys)
+              return keys.length
+            },
+          } : undefined),
+        } : undefined),
+      },
+      workspaceRegistry: {
+        list: () => [{
+          id: 'ws',
+          sessionIds: [sessionId],
+          detachSession: async (id) => {
+            order.push(`detach:${id}`)
+          },
+        }],
+        unpinSession: async (id) => {
+          order.push(`unpin:${id}`)
+        },
+        unarchiveSession: async (id) => {
+          order.push(`unarchive:${id}`)
+        },
+      },
+    },
+  })
+  const origEmit = f.ctx.emit
+  f.ctx.emit = (event, ...args) => {
+    order.push(`emit:${event}:${args[0]}`)
+    origEmit(event, ...args)
+  }
+
+  const result = await f.lifecycle.cleanupSessions({ action: 'delete', dryRun: false, confirm: true })
+  assert.equal(result.deleted, 1)
+  assert.deepEqual(deletedCacheKeys.sort(), ['abc123', 'session-abc123'])
+  assert.deepEqual(f.ctx.emitted, [['api-session/removed', sessionId]])
+  assert.deepEqual(order, [
+    'projcache',
+    `emit:api-session/removed:${sessionId}`,
+    `detach:${sessionId}`,
+    `unpin:${sessionId}`,
+    `unarchive:${sessionId}`,
+  ])
+})
+
+test('delete falls back to per-key projection cache delete and tolerates cache errors', async () => {
+  const deletedKeys = []
+  const sessionId = 'session-xyz789'
+  const f = fixture({
+    rows: [{ sessionId, updatedAt: 1, archived: true }],
+    overrides: {
+      storageDomain: {
+        get: (name) => (name === 'session_projcache' ? {
+          table: (tableName) => (tableName === 'sessions' ? {
+            delete: async (key) => {
+              deletedKeys.push(key)
+              if (key === 'xyz789') throw new Error('simulated cache error')
+              return true
+            },
+          } : undefined),
+        } : undefined),
+      },
+    },
+  })
+  const result = await f.lifecycle.cleanupSessions({ action: 'delete', dryRun: false, confirm: true })
+  assert.equal(result.deleted, 1)
+  assert.deepEqual(deletedKeys.sort(), ['session-xyz789', 'xyz789'])
+  assert.deepEqual(f.ctx.emitted, [['api-session/removed', sessionId]])
 })
