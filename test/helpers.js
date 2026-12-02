@@ -19,10 +19,14 @@ export function quietLogger() {
 
 export function createMockContext({ services = {}, logger = quietLogger() } = {}) {
   const hooks = new Map()
+  const emitted = []
   const ctx = {
     logger,
     get(name) {
       return services[name]
+    },
+    emit(event, ...args) {
+      emitted.push([event, ...args])
     },
     on(event, listener, options) {
       const opts = typeof options === 'boolean' ? { prepend: options } : (options ?? {})
@@ -41,6 +45,7 @@ export function createMockContext({ services = {}, logger = quietLogger() } = {}
       return fn()
     },
     hooks,
+    emitted,
     services,
   }
 
